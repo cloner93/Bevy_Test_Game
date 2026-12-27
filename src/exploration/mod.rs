@@ -1,5 +1,6 @@
 //! Fog-of-war exploration state, biome/landmark discovery tracking, scanner, and 3D beacons.
 
+pub mod map_renderer;
 pub mod map_ui;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -7,6 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bevy::prelude::*;
 
 use crate::blocks::BlockRegistry;
+use crate::core::{ActiveModal, ExplorationDirty, GameSet, RegenerateWorld};
 use crate::player::Player;
 use crate::worldgen::{ActiveGenerator, Biome, Landmark, POI_REGION_SIZE, TerrainGenerator};
 
@@ -59,7 +61,6 @@ pub struct DiscoveryToast {
 /// UI camera state for the fullscreen interactive World Map (`M`).
 #[derive(Resource, Debug)]
 pub struct WorldMapState {
-    pub open: bool,
     pub pan_offset_cells: Vec2,
     /// Map cells per pixel on the fullscreen World Map (`0.5` zoomed in .. `4.0` zoomed out).
     pub zoom: f32,
@@ -68,7 +69,6 @@ pub struct WorldMapState {
 impl Default for WorldMapState {
     fn default() -> Self {
         Self {
-            open: false,
             pan_offset_cells: Vec2::ZERO,
             zoom: 1.0,
         }
@@ -374,11 +374,11 @@ fn update_exploration(
 fn handle_scanner_input(
     keys: Res<ButtonInput<KeyCode>>,
     terrain_gen: Res<ActiveGenerator>,
-    panel_state: Option<Res<crate::settings_panel::SettingsPanelState>>,
+    modal: Res<ActiveModal>,
     mut exploration: ResMut<ExplorationState>,
     player_q: Query<&Transform, With<Player>>,
 ) {
-    if panel_state.is_some_and(|s| s.open) {
+    if modal.any_open() {
         return;
     }
     if !keys.just_pressed(KeyCode::KeyX) {
@@ -389,6 +389,22 @@ fn handle_scanner_input(
     };
     let player_xz = Vec2::new(tf.translation.x, tf.translation.z);
     exploration.scan_nearest_undiscovered(player_xz, terrain_gen.0.as_ref());
+}
+
+fn consume_exploration_dirty(
+    mut reader: MessageReader<ExplorationDirty>,
+    mut exploration: ResMut<ExplorationState>,
+) {
+    if reader.read().next().is_some() {
+        exploration.map_dirty = true;
+    }
+}
+
+fn on_regenerate_world(
+    _trigger: On<RegenerateWorld>,
+    mut exploration: ResMut<ExplorationState>,
+) {
+    exploration.reset();
 }
 
 fn draw_waypoint_beacon_gizmo(
@@ -444,22 +460,32 @@ impl Plugin for ExplorationPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<WorldMapState>()
             .init_resource::<ExplorationState>()
-            .add_systems(Startup, map_ui::setup_exploration_ui)
+            .add_observer(on_regenerate_world)
             .add_observer(map_ui::on_map_button_activate)
+            .add_systems(Startup, map_ui::setup_exploration_ui)
+            .add_systems(Update, map_ui::toggle_world_map.in_set(GameSet::Input))
+            .add_systems(Update, handle_scanner_input.in_set(GameSet::Gameplay))
+            .add_systems(
+                Update,
+                (consume_exploration_dirty, update_exploration)
+                    .chain()
+                    .in_set(GameSet::WorldUpdate),
+            )
+            .add_systems(
+                Update,
+                draw_waypoint_beacon_gizmo.in_set(GameSet::Presentation),
+            )
             .add_systems(
                 Update,
                 (
-                    map_ui::toggle_world_map,
-                    handle_scanner_input,
-                    update_exploration,
                     map_ui::handle_world_map_controls,
                     map_ui::update_map_button_visuals,
                     map_ui::update_map_textures,
                     map_ui::update_compass_bar,
                     map_ui::update_discovery_toast_and_sidebar,
-                    draw_waypoint_beacon_gizmo,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(GameSet::UiSync),
             );
     }
 }

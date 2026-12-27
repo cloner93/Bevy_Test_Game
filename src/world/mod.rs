@@ -5,6 +5,7 @@
 //! copying voxel buffers on the main thread.
 
 pub mod chunk;
+pub mod persistence;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,10 +13,12 @@ use std::sync::Arc;
 use bevy::prelude::*;
 
 use crate::blocks::BlockId;
+use crate::core::RegenerateWorld;
 pub use chunk::{
     CHUNK_SIZE, CHUNK_SIZE_I32, CHUNK_VOLUME, ChunkData, chunk_local_to_world,
     chunk_to_world_origin, local_to_index, world_to_chunk_pos, world_to_local_pos,
 };
+pub use persistence::{ActiveChunkStorage, ChunkStorage, InMemoryChunkStorage};
 
 /// The 6 cardinal unit neighbor offsets.
 pub const CARDINAL_OFFSETS: [IVec3; 6] = [
@@ -33,6 +36,7 @@ pub struct VoxelWorld {
     chunks: HashMap<IVec3, Arc<ChunkData>>,
     chunk_entities: HashMap<IVec3, Entity>,
     dirty_chunks: HashSet<IVec3>,
+    modified_chunks: HashSet<IVec3>,
 }
 
 impl VoxelWorld {
@@ -66,6 +70,7 @@ impl VoxelWorld {
         }
 
         self.dirty_chunks.insert(chunk_pos);
+        self.modified_chunks.insert(chunk_pos);
 
         // Mark cardinal and diagonal neighbor chunks if touching faces/edges/corners.
         let dx = axis_boundary_step(local.x);
@@ -115,6 +120,7 @@ impl VoxelWorld {
     pub fn insert_chunk(&mut self, chunk_pos: IVec3, data: ChunkData) {
         self.chunks.insert(chunk_pos, Arc::new(data));
         self.dirty_chunks.insert(chunk_pos);
+        self.modified_chunks.insert(chunk_pos);
 
         for oz in -1..=1 {
             for oy in -1..=1 {
@@ -135,7 +141,14 @@ impl VoxelWorld {
     pub fn remove_chunk(&mut self, chunk_pos: IVec3) -> Option<Entity> {
         self.chunks.remove(&chunk_pos);
         self.dirty_chunks.remove(&chunk_pos);
+        self.modified_chunks.remove(&chunk_pos);
         self.chunk_entities.remove(&chunk_pos)
+    }
+
+    /// Returns `true` if `chunk_pos` has player edits since it was loaded.
+    #[inline]
+    pub fn is_modified(&self, chunk_pos: IVec3) -> bool {
+        self.modified_chunks.contains(&chunk_pos)
     }
 
     /// Returns a cloned `Arc` reference to the chunk at `chunk_pos`, if loaded.
@@ -185,6 +198,7 @@ impl VoxelWorld {
     pub fn mark_dirty(&mut self, chunk_pos: IVec3) {
         if self.chunks.contains_key(&chunk_pos) {
             self.dirty_chunks.insert(chunk_pos);
+        self.modified_chunks.insert(chunk_pos);
         }
     }
 
@@ -208,6 +222,7 @@ impl VoxelWorld {
     pub fn clear_all_chunks(&mut self) -> Vec<Entity> {
         self.chunks.clear();
         self.dirty_chunks.clear();
+        self.modified_chunks.clear();
         self.chunk_entities.drain().map(|(_, e)| e).collect()
     }
 }
@@ -223,12 +238,26 @@ fn axis_boundary_step(local: u32) -> i32 {
     }
 }
 
-/// Plugin initializing the [`VoxelWorld`] resource.
+fn on_regenerate_world(
+    _trigger: On<RegenerateWorld>,
+    mut commands: Commands,
+    mut world: ResMut<VoxelWorld>,
+    storage: Res<ActiveChunkStorage>,
+) {
+    storage.0.clear();
+    for entity in world.clear_all_chunks() {
+        commands.entity(entity).despawn();
+    }
+}
+
+/// Plugin initializing the [`VoxelWorld`] resource, [`ActiveChunkStorage`], and regeneration observer.
 pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<VoxelWorld>();
+        app.init_resource::<VoxelWorld>()
+            .init_resource::<ActiveChunkStorage>()
+            .add_observer(on_regenerate_world);
     }
 }
 

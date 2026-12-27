@@ -3,33 +3,23 @@
 //! Press `Tab` to toggle the floating right-hand panel. Opening the panel unlocks
 //! the mouse cursor so buttons can be clicked without recapturing the view.
 
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
-use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::ui::{Pressed, ScrollPosition};
 use bevy::ui_widgets::{Activate, Button as UiButton};
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
-use crate::meshing::PendingMeshTasks;
-use crate::player::{CursorLockState, Player, PlayerSettings};
-use crate::world::VoxelWorld;
-use crate::worldgen::{ActiveGenerator, DefaultTerrainGenerator, PendingGenTasks, WorldGenConfig};
-
-const PANEL_BG: Color = Color::srgba(0.05, 0.07, 0.11, 0.88);
-const BTN_NORMAL: Color = Color::srgba(0.18, 0.22, 0.30, 0.95);
-const BTN_HOVER: Color = Color::srgba(0.28, 0.35, 0.48, 0.98);
-const BTN_PRESS: Color = Color::srgba(0.38, 0.48, 0.65, 1.0);
-const BTN_ACCENT: Color = Color::srgba(0.18, 0.46, 0.30, 0.96);
-const BTN_ACCENT_HOVER: Color = Color::srgba(0.24, 0.58, 0.38, 1.0);
-const SECTION_COLOR: Color = Color::srgb(0.62, 0.80, 1.0);
-
-/// Marker component attached to the main directional sun light.
-#[derive(Component, Debug)]
-pub struct SunLight;
+use crate::atmosphere::LightingSettings;
+use crate::core::{
+    ActiveModal, ExplorationDirty, GameSet, ModalKind, RegenerateWorld, TeleportPlayer,
+};
+use crate::player::{Player, PlayerSettings};
+use crate::ui::theme::{
+    BTN_ACCENT, BTN_NORMAL, PANEL_BG, SECTION_COLOR, apply_vertical_scroll, button_bg_color,
+};
+use crate::worldgen::{ActiveGenerator, WorldGenConfig};
 
 /// Marker component attached to the root node of the settings panel.
 #[derive(Component, Debug)]
@@ -38,68 +28,6 @@ struct SettingsPanelRoot;
 /// Collapsible container holding Developer Mode toggles & quick actions.
 #[derive(Component, Debug)]
 struct DevOptionsContainer;
-
-/// Tracks whether the live settings panel is currently open.
-#[derive(Resource, Default, Debug)]
-pub struct SettingsPanelState {
-    pub open: bool,
-}
-
-/// Live-editable lighting and sky atmosphere parameters.
-#[derive(Resource, Clone, Debug)]
-pub struct LightingSettings {
-    pub sun_illuminance: f32,
-    /// Elevation angle in degrees (`-15.0` night .. `85.0` high noon).
-    pub sun_elevation_deg: f32,
-    pub ambient_brightness: f32,
-    pub shadows_enabled: bool,
-}
-
-impl Default for LightingSettings {
-    fn default() -> Self {
-        Self {
-            sun_illuminance: 12_000.0,
-            sun_elevation_deg: 52.0,
-            ambient_brightness: 420.0,
-            shadows_enabled: true,
-        }
-    }
-}
-
-impl LightingSettings {
-    /// Computes the directional light transform for the current sun elevation.
-    pub fn sun_transform(&self) -> Transform {
-        let elev = self.sun_elevation_deg.to_radians();
-        let azimuth = 0.65_f32;
-        let dist = 100.0;
-        let y = elev.sin() * dist;
-        let horiz = elev.cos() * dist;
-        let x = azimuth.cos() * horiz;
-        let z = azimuth.sin() * horiz;
-        Transform::from_xyz(x, y, z).looking_at(Vec3::ZERO, Vec3::Y)
-    }
-}
-
-/// Computes a smooth sky background color blending night, sunset, and clear day.
-pub fn sky_color_for_elevation(elevation_deg: f32) -> Color {
-    let night = Vec3::new(0.04, 0.06, 0.14);
-    let sunset = Vec3::new(0.88, 0.48, 0.30);
-    let day = Vec3::new(0.56, 0.78, 0.96);
-
-    let rgb = if elevation_deg <= -5.0 {
-        night
-    } else if elevation_deg < 4.0 {
-        let t = (elevation_deg + 5.0) / 9.0;
-        night.lerp(sunset, t)
-    } else if elevation_deg < 16.0 {
-        let t = (elevation_deg - 4.0) / 12.0;
-        sunset.lerp(day, t)
-    } else {
-        day
-    };
-
-    Color::srgb(rgb.x, rgb.y, rgb.z)
-}
 
 #[derive(Component, Copy, Clone, Debug)]
 enum SettingAction {
@@ -629,36 +557,17 @@ fn spawn_full_button(parent: &mut ChildSpawnerCommands, label: &str, action: Set
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn toggle_settings_panel(
     keys: Res<ButtonInput<KeyCode>>,
-    mut state: ResMut<SettingsPanelState>,
-    mut map_state: Option<ResMut<crate::exploration::WorldMapState>>,
-    mut catalog_state: Option<ResMut<crate::ui::MaterialCatalogState>>,
-    mut lock_state: ResMut<CursorLockState>,
+    mut modal: ResMut<ActiveModal>,
     mut panel_q: Query<&mut Node, With<SettingsPanelRoot>>,
-    mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     if keys.just_pressed(KeyCode::Tab) {
-        state.open = !state.open;
-        if state.open {
-            if let Some(map) = map_state.as_mut() {
-                map.open = false;
-            }
-            if let Some(catalog) = catalog_state.as_mut() {
-                catalog.open = false;
-            }
-            lock_state.locked = false;
-            lock_state.just_locked = false;
-            if let Ok(mut cursor) = cursor_q.single_mut() {
-                cursor.grab_mode = CursorGrabMode::None;
-                cursor.visible = true;
-            }
-        }
+        modal.toggle(ModalKind::Settings);
     }
 
     if let Ok(mut node) = panel_q.single_mut() {
-        let target = if state.open {
+        let target = if modal.is_open(ModalKind::Settings) {
             Display::Flex
         } else {
             Display::None
@@ -670,32 +579,15 @@ fn toggle_settings_panel(
 }
 
 fn update_button_visuals(
-    state: Res<SettingsPanelState>,
+    modal: Res<ActiveModal>,
     mut btn_q: Query<(&SettingAction, &Hovered, Has<Pressed>, &mut BackgroundColor)>,
 ) {
-    if !state.open {
+    if !modal.is_open(ModalKind::Settings) {
         return;
     }
 
     for (&action, hovered, pressed, mut bg) in &mut btn_q {
-        let base = if action.is_accent() {
-            BTN_ACCENT
-        } else {
-            BTN_NORMAL
-        };
-        let hover = if action.is_accent() {
-            BTN_ACCENT_HOVER
-        } else {
-            BTN_HOVER
-        };
-
-        *bg = BackgroundColor(if pressed {
-            BTN_PRESS
-        } else if hovered.get() {
-            hover
-        } else {
-            base
-        });
+        *bg = BackgroundColor(button_bg_color(action.is_accent(), hovered.get(), pressed));
     }
 }
 
@@ -703,21 +595,19 @@ fn update_button_visuals(
 fn on_setting_button_activate(
     activate: On<Activate>,
     mut commands: Commands,
-    state: Res<SettingsPanelState>,
+    modal: Res<ActiveModal>,
     mut gen_config: ResMut<WorldGenConfig>,
-    mut active_gen: ResMut<ActiveGenerator>,
+    active_gen: Res<ActiveGenerator>,
     mut player_settings: ResMut<PlayerSettings>,
     mut lighting: ResMut<LightingSettings>,
-    mut world: ResMut<VoxelWorld>,
-    mut pending_gen: ResMut<PendingGenTasks>,
-    mut pending_mesh: ResMut<PendingMeshTasks>,
     mut exploration: Option<ResMut<crate::exploration::ExplorationState>>,
     mut atmosphere: Option<ResMut<crate::atmosphere::AtmosphereState>>,
     mut dev_tools: Option<ResMut<crate::dev_tools::DevToolsState>>,
-    mut player_q: Query<(&mut Player, &mut Transform)>,
+    mut dirty: MessageWriter<ExplorationDirty>,
+    player_q: Query<&Transform, With<Player>>,
     action_q: Query<&SettingAction>,
 ) {
-    if !state.open {
+    if !modal.is_open(ModalKind::Settings) {
         return;
     }
     let Ok(&action) = action_q.get(activate.entity) else {
@@ -826,25 +716,19 @@ fn on_setting_button_activate(
         SettingAction::ToggleDevMode => {
             if let Some(dev) = dev_tools.as_mut() {
                 dev.enabled = !dev.enabled;
-                if let Some(exp) = exploration.as_mut() {
-                    exp.map_dirty = true;
-                }
+                dirty.write(ExplorationDirty);
             }
         }
         SettingAction::ToggleDevFullMap => {
             if let Some(dev) = dev_tools.as_mut() {
                 dev.reveal_full_map = !dev.reveal_full_map;
-                if let Some(exp) = exploration.as_mut() {
-                    exp.map_dirty = true;
-                }
+                dirty.write(ExplorationDirty);
             }
         }
         SettingAction::ToggleDevTrail => {
             if let Some(dev) = dev_tools.as_mut() {
                 dev.show_movement_trail = !dev.show_movement_trail;
-                if let Some(exp) = exploration.as_mut() {
-                    exp.map_dirty = true;
-                }
+                dirty.write(ExplorationDirty);
             }
         }
         SettingAction::ToggleDevChunkBorders => {
@@ -860,20 +744,14 @@ fn on_setting_button_activate(
         SettingAction::DevTeleportWaypoint => {
             if let Some(exp) = exploration.as_deref()
                 && let Some(wp) = &exp.custom_waypoint
-                && let Ok((mut player, mut tf)) = player_q.single_mut()
             {
-                crate::dev_tools::teleport_player_safely(
-                    wp.world_xz,
-                    active_gen.0.as_ref(),
-                    gen_config.sea_level,
-                    player_settings.half_extents.y,
-                    &mut player,
-                    &mut tf,
-                );
+                commands.trigger(TeleportPlayer {
+                    target_xz: wp.world_xz,
+                });
             }
         }
         SettingAction::DevTeleportSettlement => {
-            if let Ok((mut player, mut tf)) = player_q.single_mut() {
+            if let Ok(tf) = player_q.single() {
                 let p_xz = Vec2::new(tf.translation.x, tf.translation.z);
                 let px = p_xz.x.floor() as i32;
                 let pz = p_xz.y.floor() as i32;
@@ -896,14 +774,12 @@ fn on_setting_button_activate(
                         da.total_cmp(&db)
                     });
                 if let Some(lm) = nearest {
-                    crate::dev_tools::teleport_player_safely(
-                        Vec2::new(lm.position.x as f32 + 0.5, lm.position.z as f32 + 12.0),
-                        active_gen.0.as_ref(),
-                        gen_config.sea_level,
-                        player_settings.half_extents.y,
-                        &mut player,
-                        &mut tf,
-                    );
+                    commands.trigger(TeleportPlayer {
+                        target_xz: Vec2::new(
+                            lm.position.x as f32 + 0.5,
+                            lm.position.z as f32 + 12.0,
+                        ),
+                    });
                 }
             }
         }
@@ -917,9 +793,7 @@ fn on_setting_button_activate(
         SettingAction::DevClearTrail => {
             if let Some(dev) = dev_tools.as_mut() {
                 dev.clear_trail();
-                if let Some(exp) = exploration.as_mut() {
-                    exp.map_dirty = true;
-                }
+                dirty.write(ExplorationDirty);
             }
         }
         SettingAction::ResetDefaults => {
@@ -929,68 +803,13 @@ fn on_setting_button_activate(
     }
 
     if regenerate {
-        let new_gen = DefaultTerrainGenerator::from_config(&gen_config);
-        for entity in world.clear_all_chunks() {
-            commands.entity(entity).despawn();
-        }
-        pending_gen.clear();
-        pending_mesh.clear();
-
-        if let Ok((mut player, mut tf)) = player_q.single_mut() {
-            let px = tf.translation.x.floor() as i32;
-            let pz = tf.translation.z.floor() as i32;
-            let surface_y = new_gen.surface_height(px, pz).max(gen_config.sea_level);
-            let safe_y = surface_y as f32 + 1.0 + player_settings.half_extents.y + 1.5;
-            if tf.translation.y < safe_y || !player.fly_mode {
-                tf.translation.y = safe_y;
-            }
-            player.velocity = Vec3::ZERO;
-            player.grounded = false;
-        }
-
-        if let Some(exp) = exploration.as_mut() {
-            exp.reset();
-        }
-
-        active_gen.0 = Arc::new(new_gen);
-    }
-}
-
-fn apply_lighting_settings(
-    lighting: Res<LightingSettings>,
-    gen_config: Res<WorldGenConfig>,
-    mut clear_color: ResMut<ClearColor>,
-    mut ambient: ResMut<GlobalAmbientLight>,
-    mut sun_q: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
-    mut fog_q: Query<&mut DistanceFog, With<crate::player::PlayerCamera>>,
-) {
-    if !lighting.is_changed() && !gen_config.is_changed() {
-        return;
-    }
-
-    if let Ok((mut light, mut tf)) = sun_q.single_mut() {
-        light.illuminance = lighting.sun_illuminance;
-        light.shadow_maps_enabled = lighting.shadows_enabled;
-        *tf = lighting.sun_transform();
-    }
-
-    let sky = sky_color_for_elevation(lighting.sun_elevation_deg);
-    ambient.brightness = lighting.ambient_brightness;
-    clear_color.0 = sky;
-
-    let view_dist = gen_config.render_distance as f32 * 16.0;
-    for mut fog in &mut fog_q {
-        fog.color = sky;
-        fog.falloff = FogFalloff::Linear {
-            start: view_dist * 0.58,
-            end: view_dist * 0.96,
-        };
+        commands.trigger(RegenerateWorld);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn sync_setting_labels(
-    state: Res<SettingsPanelState>,
+    modal: Res<ActiveModal>,
     gen_config: Res<WorldGenConfig>,
     player_settings: Res<PlayerSettings>,
     lighting: Res<LightingSettings>,
@@ -999,7 +818,7 @@ fn sync_setting_labels(
     mut dev_container_q: Query<&mut Node, With<DevOptionsContainer>>,
     mut labels_q: Query<(&ValueLabel, &mut Text)>,
 ) {
-    if !state.open {
+    if !modal.is_open(ModalKind::Settings) {
         return;
     }
 
@@ -1057,23 +876,17 @@ fn sync_setting_labels(
 }
 
 fn scroll_settings_panel(
-    state: Res<SettingsPanelState>,
+    modal: Res<ActiveModal>,
     scroll: Res<AccumulatedMouseScroll>,
     mut panel_q: Query<(&mut ScrollPosition, &ComputedNode), With<SettingsPanelRoot>>,
 ) {
-    if !state.open || scroll.delta.y.abs() < 0.001 {
+    if !modal.is_open(ModalKind::Settings) || scroll.delta.y.abs() < 0.001 {
         return;
     }
     let Ok((mut scroll_pos, computed)) = panel_q.single_mut() else {
         return;
     };
-    let inv_scale = computed.inverse_scale_factor();
-    let max_scroll = ((computed.content_size().y - computed.size().y) * inv_scale).max(0.0);
-    let dy = match scroll.unit {
-        MouseScrollUnit::Line => -scroll.delta.y * 34.0,
-        MouseScrollUnit::Pixel => -scroll.delta.y,
-    };
-    scroll_pos.y = (scroll_pos.y + dy).clamp(0.0, max_scroll);
+    apply_vertical_scroll(&scroll, &mut scroll_pos, computed, 34.0, 0.0);
 }
 
 /// Plugin providing the toggleable live in-game settings panel.
@@ -1081,42 +894,18 @@ pub struct SettingsPanelPlugin;
 
 impl Plugin for SettingsPanelPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SettingsPanelState>()
-            .init_resource::<LightingSettings>()
-            .add_systems(Startup, setup_settings_panel)
+        app.add_systems(Startup, setup_settings_panel)
             .add_observer(on_setting_button_activate)
+            .add_systems(Update, toggle_settings_panel.in_set(GameSet::Input))
             .add_systems(
                 Update,
                 (
-                    toggle_settings_panel,
                     scroll_settings_panel,
                     update_button_visuals,
-                    apply_lighting_settings,
                     sync_setting_labels,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(GameSet::UiSync),
             );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sky_color_is_darker_at_night_than_day() {
-        let night = sky_color_for_elevation(-10.0).to_linear();
-        let day = sky_color_for_elevation(50.0).to_linear();
-        let night_lum = night.red + night.green + night.blue;
-        let day_lum = day.red + day.green + day.blue;
-        assert!(day_lum > night_lum * 5.0);
-    }
-
-    #[test]
-    fn default_lighting_settings_match_expected_baseline() {
-        let defaults = LightingSettings::default();
-        assert!(defaults.sun_illuminance > 0.0);
-        assert!(defaults.sun_elevation_deg > 0.0);
-        assert!(defaults.shadows_enabled);
     }
 }

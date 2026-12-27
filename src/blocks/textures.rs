@@ -9,16 +9,18 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 
-use crate::blocks::{BlockDefinition, BlockId};
+use crate::blocks::BlockDefinition;
 
 /// Pixels per side of each square block face texture tile.
 pub const TILE_SIZE: usize = 16;
-/// Number of tile columns in the texture atlas (`8 * 16 = 128` px wide).
-pub const ATLAS_COLS: usize = 8;
-/// Number of tile rows in the texture atlas (`8 * 16 = 128` px tall, 64 tile slots).
-pub const ATLAS_ROWS: usize = 8;
+/// Number of tile columns in the texture atlas (`16 * 16 = 256` px wide).
+pub const ATLAS_COLS: usize = 16;
+/// Number of tile rows in the texture atlas (`16 * 16 = 256` px tall, 256 tile slots).
+pub const ATLAS_ROWS: usize = 16;
 pub const ATLAS_WIDTH: usize = ATLAS_COLS * TILE_SIZE;
 pub const ATLAS_HEIGHT: usize = ATLAS_ROWS * TILE_SIZE;
+/// Total number of `16x16` tile slots available in the texture atlas.
+pub const ATLAS_TILE_CAPACITY: usize = ATLAS_COLS * ATLAS_ROWS;
 
 // Dedicated atlas tile indices. Tile 0 is a neutral grayscale grain fallback for future custom blocks.
 pub const TILE_GENERIC: u16 = 0;
@@ -89,6 +91,14 @@ pub struct BlockTextureAtlas {
 }
 
 impl BlockTextureAtlas {
+    /// Builds a CPU-only atlas (without uploading to `Assets<Image>`, handy for tests).
+    pub fn new_cpu_only() -> Self {
+        Self {
+            atlas_handle: Handle::default(),
+            pixels: build_atlas_pixels(),
+        }
+    }
+
     /// Generates the complete procedural pixel-art atlas and registers it in `Assets<Image>`.
     pub fn generate(images: &mut Assets<Image>) -> Self {
         let pixels = build_atlas_pixels();
@@ -108,6 +118,21 @@ impl BlockTextureAtlas {
         Self {
             atlas_handle,
             pixels,
+        }
+    }
+
+    /// Paints a custom `16x16` tile at `tile_idx` (for modded/future blocks) and syncs the GPU image if provided.
+    pub fn register_tile(
+        &mut self,
+        tile_idx: u16,
+        painter: impl FnMut(usize, usize) -> [u8; 4],
+        images: Option<&mut Assets<Image>>,
+    ) {
+        fill_tile(&mut self.pixels, tile_idx, painter);
+        if let Some(images) = images
+            && let Some(mut img) = images.get_mut(&self.atlas_handle)
+        {
+            img.data = Some(self.pixels.clone());
         }
     }
 
@@ -165,276 +190,6 @@ impl BlockTextureAtlas {
         } else {
             raw
         }
-    }
-
-    /// Writes a 16x16 orthographic face tile preview into an `RGBA8` buffer (`16 * 16 * 4`).
-    pub fn render_orthographic_face(&self, buf: &mut [u8], def: &BlockDefinition, normal: IVec3) {
-        for ty in 0..TILE_SIZE {
-            for tx in 0..TILE_SIZE {
-                let u = (tx as f32 + 0.5) / TILE_SIZE as f32;
-                let v = (ty as f32 + 0.5) / TILE_SIZE as f32;
-                let c = self.sample_block_face(def, normal, u, v);
-                let off = (ty * TILE_SIZE + tx) * 4;
-                buf[off..off + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-    }
-
-    /// Renders a static isometric 3D block icon (`size x size`) for catalog table rows.
-    pub fn create_isometric_icon(&self, def: &BlockDefinition, size: usize) -> Image {
-        let mut buf = vec![0u8; size * size * 4];
-        self.render_rotating_schematic(
-            &mut buf,
-            size,
-            def,
-            0.785, // classic 45° isometric yaw
-            0.56,  // classic isometric pitch
-            0.0,
-            0.0,
-            false,
-        );
-        let mut img = Image::new(
-            Extent3d {
-                width: size as u32,
-                height: size as u32,
-                depth_or_array_layers: 1,
-            },
-            TextureDimension::D2,
-            buf,
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::default(),
-        );
-        img.sampler = ImageSampler::nearest();
-        img
-    }
-
-    /// Renders an animated 3D rotating & bobbing schematic voxel block into `buf` (`size x size`).
-    ///
-    /// Uses an analytical ray-box intersection against the rotated unit cube so textures stay
-    /// razor-sharp at any rotation angle without triangle seam artifacts.
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_rotating_schematic(
-        &self,
-        buf: &mut [u8],
-        size: usize,
-        def: &BlockDefinition,
-        yaw: f32,
-        pitch: f32,
-        bob_offset: f32,
-        anim_time: f32,
-        draw_backdrop: bool,
-    ) {
-        let half = size as f32 * 0.5;
-        let rot = Quat::from_rotation_x(pitch) * Quat::from_rotation_y(yaw);
-        let inv_rot = rot.inverse();
-
-        // Subtle luminous aura for crystal, beacon core, lava & lantern blocks.
-        let is_luminous = matches!(
-            def.id,
-            BlockId::CRYSTAL | BlockId::BEACON_CORE | BlockId::LAVA | BlockId::LANTERN
-        );
-        let pulse = 0.5 + 0.5 * (anim_time * 3.2).sin();
-        let aura_color = if def.id == BlockId::CRYSTAL {
-            [40.0, 225.0, 240.0]
-        } else if def.id == BlockId::LAVA {
-            [255.0, 108.0, 28.0]
-        } else {
-            [255.0, 196.0, 56.0]
-        };
-
-        // Light direction in view space (slightly top-left-front).
-        let light_dir = Vec3::new(0.45, 0.78, 0.55).normalize();
-
-        for py in 0..size {
-            for px in 0..size {
-                let mut rgba = if draw_backdrop {
-                    schematic_backdrop_pixel(px, py, size, anim_time)
-                } else {
-                    [0, 0, 0, 0]
-                };
-
-                // Orthographic ray in view space looking along -Z toward origin.
-                let vx = (px as f32 + 0.5 - half) / (size as f32 * 0.44);
-                let vy = -((py as f32 + 0.5 - half) / (size as f32 * 0.44)) - bob_offset;
-
-                // Soft elliptical shadow beneath the floating cube in schematic backdrop mode.
-                if draw_backdrop {
-                    let sx = vx / 0.85;
-                    let sy = (vy + 0.92 + bob_offset * 0.5) / 0.22;
-                    let sd = sx * sx + sy * sy;
-                    if sd < 1.0 {
-                        let k = 1.0 - (1.0 - sd) * 0.42;
-                        rgba[0] = (rgba[0] as f32 * k) as u8;
-                        rgba[1] = (rgba[1] as f32 * k) as u8;
-                        rgba[2] = (rgba[2] as f32 * k) as u8;
-                    }
-                    if is_luminous {
-                        let glow_d = (vx * vx + vy * vy).sqrt();
-                        if glow_d < 1.15 {
-                            let g = ((1.15 - glow_d) / 1.15).powi(2) * (0.20 + 0.16 * pulse);
-                            rgba[0] = (rgba[0] as f32 + aura_color[0] * g).min(255.0) as u8;
-                            rgba[1] = (rgba[1] as f32 + aura_color[1] * g).min(255.0) as u8;
-                            rgba[2] = (rgba[2] as f32 + aura_color[2] * g).min(255.0) as u8;
-                        }
-                    }
-                }
-
-                let ray_origin = inv_rot * Vec3::new(vx, vy, 3.0);
-                let ray_dir = inv_rot * Vec3::NEG_Z;
-
-                if let Some((hit_pos, normal)) = intersect_unit_cube(ray_origin, ray_dir) {
-                    let (u, v) = face_uv(hit_pos, normal);
-                    let tex = self.sample_block_face(def, normal, u, v);
-                    if tex[3] < 128 {
-                        let off = (py * size + px) * 4;
-                        buf[off..off + 4].copy_from_slice(&rgba);
-                        continue;
-                    }
-
-                    // Compute crisp directional face shading in view space.
-                    let view_normal = rot * normal.as_vec3();
-                    let ndl = view_normal.dot(light_dir).clamp(0.0, 1.0);
-                    let face_bias = if normal.y > 0 {
-                        1.04
-                    } else if normal.y < 0 {
-                        0.68
-                    } else {
-                        0.88
-                    };
-                    let mut shade = (0.58 + 0.42 * ndl) * face_bias;
-                    if is_luminous {
-                        shade = (shade + 0.16 + 0.10 * pulse).min(1.22);
-                    }
-
-                    // Subtle schematic edge highlight on cube borders.
-                    let edge_dist = (u.min(1.0 - u)).min(v.min(1.0 - v));
-                    let edge_boost = if draw_backdrop && edge_dist < 0.055 {
-                        14.0
-                    } else {
-                        0.0
-                    };
-
-                    rgba = [
-                        (tex[0] as f32 * shade + edge_boost).clamp(0.0, 255.0) as u8,
-                        (tex[1] as f32 * shade + edge_boost).clamp(0.0, 255.0) as u8,
-                        (tex[2] as f32 * shade + edge_boost).clamp(0.0, 255.0) as u8,
-                        255,
-                    ];
-                }
-
-                let off = (py * size + px) * 4;
-                buf[off..off + 4].copy_from_slice(&rgba);
-            }
-        }
-    }
-}
-
-/// Blueprint-style grid background with subtle animated scanline for the schematic stage.
-#[inline]
-fn schematic_backdrop_pixel(px: usize, py: usize, size: usize, anim_time: f32) -> [u8; 4] {
-    let mut r: i32 = 12;
-    let mut g: i32 = 17;
-    let mut b: i32 = 27;
-
-    // Subtle schematic grid every 12 pixels.
-    if px.is_multiple_of(12) || py.is_multiple_of(12) {
-        r += 7;
-        g += 11;
-        b += 18;
-    }
-
-    // Center crosshair axes.
-    let mid = size / 2;
-    if px == mid || py == mid {
-        r += 4;
-        g += 8;
-        b += 14;
-    }
-
-    // Gentle moving horizontal scanline.
-    let scan_y = ((anim_time * 18.0) as usize) % size;
-    if py == scan_y {
-        r += 10;
-        g += 20;
-        b += 28;
-    }
-
-    // Corner blueprint bracket ticks.
-    let m = 4;
-    let len = 10;
-    let near_left = px >= m && px < m + len;
-    let near_right = px + m + len >= size && px + m < size;
-    let near_top = py >= m && py < m + len;
-    let near_bottom = py + m + len >= size && py + m < size;
-    let on_corner = ((py == m || py + m + 1 == size) && (near_left || near_right))
-        || ((px == m || px + m + 1 == size) && (near_top || near_bottom));
-    if on_corner {
-        return [86, 152, 214, 255];
-    }
-
-    [r.min(255) as u8, g.min(255) as u8, b.min(255) as u8, 255]
-}
-
-/// Slab ray intersection against the centered cube `[-0.5, 0.5]^3`.
-#[inline]
-fn intersect_unit_cube(origin: Vec3, dir: Vec3) -> Option<(Vec3, IVec3)> {
-    let mut t_min = f32::NEG_INFINITY;
-    let mut t_max = f32::INFINITY;
-    let mut hit_normal = IVec3::ZERO;
-
-    for axis in 0..3 {
-        let o = origin[axis];
-        let d = dir[axis];
-        if d.abs() < 1e-6 {
-            if !(-0.5..=0.5).contains(&o) {
-                return None;
-            }
-            continue;
-        }
-        let inv_d = 1.0 / d;
-        let mut t1 = (-0.5 - o) * inv_d;
-        let mut t2 = (0.5 - o) * inv_d;
-        let mut n_sign = -1;
-        if t1 > t2 {
-            std::mem::swap(&mut t1, &mut t2);
-            n_sign = 1;
-        }
-        if t1 > t_min {
-            t_min = t1;
-            hit_normal = match axis {
-                0 => IVec3::new(n_sign, 0, 0),
-                1 => IVec3::new(0, n_sign, 0),
-                _ => IVec3::new(0, 0, n_sign),
-            };
-        }
-        t_max = t_max.min(t2);
-        if t_min > t_max {
-            return None;
-        }
-    }
-
-    if t_max < 0.0 {
-        return None;
-    }
-    let t = if t_min >= 0.0 { t_min } else { t_max };
-    Some((origin + dir * t, hit_normal))
-}
-
-/// Computes local `[0, 1]` face UVs from a hit point on `[-0.5, 0.5]^3`.
-#[inline]
-fn face_uv(p: Vec3, normal: IVec3) -> (f32, f32) {
-    if normal.y > 0 {
-        (p.x + 0.5, p.z + 0.5)
-    } else if normal.y < 0 {
-        (p.x + 0.5, 0.5 - p.z)
-    } else if normal.x > 0 {
-        (0.5 - p.z, 0.5 - p.y)
-    } else if normal.x < 0 {
-        (p.z + 0.5, 0.5 - p.y)
-    } else if normal.z > 0 {
-        (p.x + 0.5, 0.5 - p.y)
-    } else {
-        (0.5 - p.x, 0.5 - p.y)
     }
 }
 
@@ -1370,7 +1125,6 @@ fn hash2(x: usize, y: usize, salt: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocks::BlockRegistry;
 
     #[test]
     fn atlas_has_expected_size_and_non_flat_textures() {
@@ -1395,27 +1149,11 @@ mod tests {
     }
 
     #[test]
-    fn rotating_schematic_renders_textured_cube_pixels() {
-        let registry = BlockRegistry::default();
-        let atlas = BlockTextureAtlas {
-            atlas_handle: Handle::default(),
-            pixels: build_atlas_pixels(),
-        };
-        let mut buf = vec![0u8; 48 * 48 * 4];
-        atlas.render_rotating_schematic(
-            &mut buf,
-            48,
-            registry.get(BlockId::CRYSTAL),
-            0.7,
-            0.5,
-            0.0,
-            1.2,
-            false,
-        );
-        let opaque_pixels = buf.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
-        assert!(
-            opaque_pixels > 400,
-            "expected rotating 3D schematic cube to fill center pixels, got {opaque_pixels}"
-        );
+    fn custom_tile_can_be_registered_beyond_original_64_slot_limit() {
+        const { assert!(ATLAS_TILE_CAPACITY >= 256) };
+        let mut atlas = BlockTextureAtlas::new_cpu_only();
+        let custom_tile: u16 = 120;
+        atlas.register_tile(custom_tile, |_, _| [12, 234, 56, 255], None);
+        assert_eq!(atlas.sample_tile_pixel(custom_tile, 4, 7), [12, 234, 56, 255]);
     }
 }

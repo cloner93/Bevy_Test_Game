@@ -6,6 +6,7 @@
 
 pub mod atmosphere;
 pub mod blocks;
+pub mod core;
 pub mod dev_tools;
 pub mod exploration;
 pub mod interaction;

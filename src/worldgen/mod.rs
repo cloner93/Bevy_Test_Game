@@ -4,19 +4,19 @@
 //! the streaming, meshing, or exploration pipelines.
 
 pub mod biomes;
+pub mod streaming;
 pub mod structures;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy::prelude::*;
-use bevy::tasks::{AsyncComputeTaskPool, Task};
-use futures_lite::future::{block_on, poll_once};
 use noise::{NoiseFn, Perlin};
 
 use crate::blocks::BlockId;
-use crate::world::{CHUNK_SIZE, CHUNK_SIZE_I32, ChunkData, VoxelWorld, world_to_chunk_pos};
+use crate::core::GameSet;
+use crate::world::{CHUNK_SIZE, CHUNK_SIZE_I32, ChunkData};
 pub use biomes::{Biome, BiomeSample, BiomeSampler};
+pub use streaming::PendingGenTasks;
 pub use structures::{
     LANDMARK_MAX_RADIUS, Landmark, LandmarkKind, POI_REGION_SIZE, landmark_for_region,
     stamp_landmark_into_chunk,
@@ -64,6 +64,7 @@ pub trait TerrainGenerator: Send + Sync + 'static {
     fn biome_at(&self, wx: i32, wz: i32) -> Biome;
     fn map_surface_sample(&self, wx: i32, wz: i32) -> (i32, BlockId, Biome);
     fn landmarks_in_bounds(&self, min_xz: IVec2, max_xz: IVec2) -> Vec<Landmark>;
+    fn find_safe_spawn(&self) -> IVec3;
 }
 
 /// Resource wrapper holding the active [`TerrainGenerator`] implementation.
@@ -996,6 +997,10 @@ impl TerrainGenerator for DefaultTerrainGenerator {
         }
         results
     }
+
+    fn find_safe_spawn(&self) -> IVec3 {
+        DefaultTerrainGenerator::find_safe_spawn(self)
+    }
 }
 
 #[inline]
@@ -1009,108 +1014,6 @@ fn position_hash(x: i32, z: i32, seed: u32) -> u64 {
     h
 }
 
-/// Marker resource tracking in-flight background terrain generation tasks.
-#[derive(Resource, Default)]
-pub struct PendingGenTasks {
-    tasks: HashMap<IVec3, Task<ChunkData>>,
-}
-
-impl PendingGenTasks {
-    /// Cancels and drops all in-flight terrain generation tasks.
-    pub fn clear(&mut self) {
-        self.tasks.clear();
-    }
-}
-
-/// Schedules nearby missing chunks on [`AsyncComputeTaskPool`] and unloads far ones.
-fn stream_chunks_around_player(
-    mut commands: Commands,
-    config: Res<WorldGenConfig>,
-    generator: Res<ActiveGenerator>,
-    mut world: ResMut<VoxelWorld>,
-    mut pending: ResMut<PendingGenTasks>,
-    viewer_q: Query<&GlobalTransform, With<crate::player::Player>>,
-) {
-    let Ok(viewer_tf) = viewer_q.single() else {
-        return;
-    };
-    let center = world_to_chunk_pos(viewer_tf.translation().floor().as_ivec3());
-    let unload_radius = config.render_distance + 2;
-
-    // Unload chunks outside the retention radius.
-    let to_unload: Vec<IVec3> = world
-        .chunk_positions()
-        .copied()
-        .filter(|pos| {
-            (pos.x - center.x).abs() > unload_radius || (pos.z - center.z).abs() > unload_radius
-        })
-        .collect();
-    for pos in to_unload {
-        if let Some(entity) = world.remove_chunk(pos) {
-            commands.entity(entity).despawn();
-        }
-        pending.tasks.remove(&pos);
-    }
-
-    let available_slots = config
-        .max_concurrent_tasks
-        .saturating_sub(pending.tasks.len());
-    if available_slots == 0 {
-        return;
-    }
-
-    // Collect missing chunks inside render_distance, closest first.
-    let mut candidates = Vec::new();
-    for dz in -config.render_distance..=config.render_distance {
-        for dx in -config.render_distance..=config.render_distance {
-            if dx * dx + dz * dz > config.render_distance * config.render_distance + 1 {
-                continue;
-            }
-            for cy in config.min_chunk_y..=config.max_chunk_y {
-                let pos = IVec3::new(center.x + dx, cy, center.z + dz);
-                if !world.has_chunk(pos) && !pending.tasks.contains_key(&pos) {
-                    candidates.push(pos);
-                }
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        return;
-    }
-
-    candidates.sort_by_key(|pos| {
-        let dx = pos.x - center.x;
-        let dy = pos.y - center.y;
-        let dz = pos.z - center.z;
-        dx * dx + dz * dz + dy * dy
-    });
-
-    let pool = AsyncComputeTaskPool::get();
-    for pos in candidates.into_iter().take(available_slots) {
-        let terrain_gen = Arc::clone(&generator.0);
-        let task = pool.spawn(async move { terrain_gen.generate_chunk(pos) });
-        pending.tasks.insert(pos, task);
-    }
-}
-
-/// Polls completed generation tasks and inserts finished chunks into [`VoxelWorld`].
-fn poll_generated_chunks(mut world: ResMut<VoxelWorld>, mut pending: ResMut<PendingGenTasks>) {
-    let mut finished = Vec::new();
-    pending.tasks.retain(|&pos, task| {
-        if let Some(chunk) = block_on(poll_once(task)) {
-            finished.push((pos, chunk));
-            false
-        } else {
-            true
-        }
-    });
-
-    for (pos, chunk) in finished {
-        world.insert_chunk(pos, chunk);
-    }
-}
-
 /// Plugin registering procedural world generation and streaming systems.
 pub struct WorldGenPlugin;
 
@@ -1122,7 +1025,16 @@ impl Plugin for WorldGenPlugin {
         app.insert_resource(config)
             .insert_resource(generator)
             .init_resource::<PendingGenTasks>()
-            .add_systems(Update, (stream_chunks_around_player, poll_generated_chunks).chain());
+            .add_observer(streaming::on_regenerate_world)
+            .add_systems(
+                Update,
+                (
+                    streaming::stream_chunks_around_player,
+                    streaming::poll_generated_chunks,
+                )
+                    .chain()
+                    .in_set(GameSet::WorldUpdate),
+            );
     }
 }
 

@@ -4,23 +4,25 @@
 //! Dynamically reads all non-air blocks from [`BlockRegistry`] so any block registered
 //! now or in the future automatically appears in the table under its [`BlockCategory`].
 
-use bevy::asset::RenderAssetUsages;
-use bevy::image::ImageSampler;
-use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::{Pressed, ScrollPosition};
 use bevy::ui_widgets::{Activate, Button as UiButton};
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::blocks::textures::{BlockTextureAtlas, TILE_SIZE};
-use crate::blocks::{BlockCategory, BlockDefinition, BlockId, BlockRegistry, PlayerHotbar};
-use crate::exploration::WorldMapState;
-use crate::player::{CursorLockState, Player};
-use crate::settings_panel::SettingsPanelState;
+use crate::blocks::{BlockCategory, BlockDefinition, BlockId, BlockRegistry};
+use crate::core::{ActiveModal, ModalKind};
+use crate::player::{Player, PlayerHotbar};
+use crate::ui::schematic::{
+    SchematicRenderParams, create_isometric_icon, render_orthographic_face,
+    render_rotating_schematic,
+};
+use crate::ui::theme::{
+    BTN_ACCENT, BTN_ACCENT_HOVER, PANEL_BG_SOLID as PANEL_BG, apply_vertical_scroll,
+    create_nearest_rgba_image,
+};
 
-const PANEL_BG: Color = Color::srgba(0.05, 0.07, 0.11, 0.93);
 const ROW_NORMAL: Color = Color::srgba(0.10, 0.14, 0.21, 0.92);
 const ROW_HOVER: Color = Color::srgba(0.19, 0.27, 0.40, 0.98);
 const ROW_PREVIEWED: Color = Color::srgba(0.16, 0.24, 0.36, 0.96);
@@ -29,8 +31,6 @@ const ROW_EQUIPPED: Color = Color::srgba(0.13, 0.28, 0.22, 0.95);
 const TAB_NORMAL: Color = Color::srgba(0.14, 0.18, 0.26, 0.95);
 const TAB_ACTIVE: Color = Color::srgba(0.21, 0.44, 0.65, 1.0);
 const TAB_HOVER: Color = Color::srgba(0.23, 0.30, 0.43, 0.98);
-const BTN_ACCENT: Color = Color::srgba(0.17, 0.48, 0.31, 0.96);
-const BTN_ACCENT_HOVER: Color = Color::srgba(0.24, 0.60, 0.39, 1.0);
 
 const SCHEMATIC_TEX_SIZE: usize = 88;
 const SCHEMATIC_DISPLAY_PX: f32 = 176.0;
@@ -45,10 +45,9 @@ pub(super) struct CatalogPreviewTextures {
     pub face_bottom: Handle<Image>,
 }
 
-/// Tracks whether the Material Catalog modal (`B`) is open, filter state, and previewed block.
+/// Tracks Material Catalog filter state and previewed block.
 #[derive(Resource, Debug)]
 pub struct MaterialCatalogState {
-    pub open: bool,
     /// `None` shows all categories; `Some(cat)` filters the table to that category.
     pub selected_category: Option<BlockCategory>,
     /// Block currently showcased in the animated 3D schematic panel.
@@ -64,7 +63,6 @@ pub struct MaterialCatalogState {
 impl Default for MaterialCatalogState {
     fn default() -> Self {
         Self {
-            open: false,
             selected_category: None,
             preview_block: BlockId::GRASS,
             last_ortho_block: None,
@@ -116,30 +114,15 @@ pub(super) struct PreviewMetaText;
 #[derive(Component)]
 pub(super) struct PreviewPropsText;
 
-fn create_nearest_rgba_image(size: usize, fill: [u8; 4]) -> Image {
-    let mut img = Image::new_fill(
-        Extent3d {
-            width: size as u32,
-            height: size as u32,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        &fill,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    img.sampler = ImageSampler::nearest();
-    img
-}
-
 pub(super) fn setup_material_catalog(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let schematic_3d = images.add(create_nearest_rgba_image(
         SCHEMATIC_TEX_SIZE,
+        SCHEMATIC_TEX_SIZE,
         [12, 17, 27, 255],
     ));
-    let face_top = images.add(create_nearest_rgba_image(TILE_SIZE, [20, 26, 38, 255]));
-    let face_side = images.add(create_nearest_rgba_image(TILE_SIZE, [20, 26, 38, 255]));
-    let face_bottom = images.add(create_nearest_rgba_image(TILE_SIZE, [20, 26, 38, 255]));
+    let face_top = images.add(create_nearest_rgba_image(TILE_SIZE, TILE_SIZE, [20, 26, 38, 255]));
+    let face_side = images.add(create_nearest_rgba_image(TILE_SIZE, TILE_SIZE, [20, 26, 38, 255]));
+    let face_bottom = images.add(create_nearest_rgba_image(TILE_SIZE, TILE_SIZE, [20, 26, 38, 255]));
 
     commands.insert_resource(CatalogPreviewTextures {
         schematic_3d: schematic_3d.clone(),
@@ -664,50 +647,22 @@ fn spawn_material_row(
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn toggle_material_catalog(
     keys: Res<ButtonInput<KeyCode>>,
     hotbar: Res<PlayerHotbar>,
     player_q: Query<&Player>,
+    mut modal: ResMut<ActiveModal>,
     mut catalog_state: ResMut<MaterialCatalogState>,
-    mut map_state: Option<ResMut<WorldMapState>>,
-    mut panel_state: Option<ResMut<SettingsPanelState>>,
-    mut lock_state: ResMut<CursorLockState>,
     mut root_q: Query<&mut Node, With<CatalogRoot>>,
-    mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    let toggle_b = keys.just_pressed(KeyCode::KeyB);
-    let close_esc = keys.just_pressed(KeyCode::Escape) && catalog_state.open && !lock_state.locked;
-
-    if toggle_b || close_esc {
-        let next_open = if close_esc {
-            false
-        } else {
-            !catalog_state.open
-        };
-        catalog_state.open = next_open;
-
-        if next_open {
-            if let Ok(player) = player_q.single() {
-                catalog_state.preview_block = hotbar.get(player.selected_slot);
-            }
-            if let Some(map) = map_state.as_mut() {
-                map.open = false;
-            }
-            if let Some(panel) = panel_state.as_mut() {
-                panel.open = false;
-            }
-            lock_state.locked = false;
-            lock_state.just_locked = false;
-            if let Ok(mut cursor) = cursor_q.single_mut() {
-                cursor.grab_mode = CursorGrabMode::None;
-                cursor.visible = true;
-            }
-        }
+    if keys.just_pressed(KeyCode::KeyB) && modal.toggle(ModalKind::MaterialCatalog)
+        && let Ok(player) = player_q.single()
+    {
+        catalog_state.preview_block = hotbar.get(player.selected_slot);
     }
 
     if let Ok(mut node) = root_q.single_mut() {
-        let target = if catalog_state.open {
+        let target = if modal.is_open(ModalKind::MaterialCatalog) {
             Display::Flex
         } else {
             Display::None
@@ -744,7 +699,7 @@ pub(super) fn sync_catalog_rows_from_registry(
     let icons: Vec<(&BlockDefinition, Handle<Image>)> = registry
         .all_materials()
         .map(|def| {
-            let img = atlas.create_isometric_icon(def, ROW_ICON_TEX_SIZE);
+            let img = create_isometric_icon(&atlas, def, ROW_ICON_TEX_SIZE);
             (def, images.add(img))
         })
         .collect();
@@ -763,11 +718,12 @@ pub(super) fn scroll_material_catalog(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     scroll: Res<AccumulatedMouseScroll>,
+    modal: Res<ActiveModal>,
     mut catalog_state: ResMut<MaterialCatalogState>,
     mut body_q: Query<(&mut ScrollPosition, &ComputedNode), With<CatalogTableBody>>,
     mut thumb_q: Query<&mut Node, With<CatalogScrollbarThumb>>,
 ) {
-    if !catalog_state.open {
+    if !modal.is_open(ModalKind::MaterialCatalog) {
         return;
     }
     let Ok((mut scroll_pos, computed)) = body_q.single_mut() else {
@@ -781,29 +737,23 @@ pub(super) fn scroll_material_catalog(
 
     let inv_scale = computed.inverse_scale_factor();
     let visible_h = computed.size().y * inv_scale;
-    let content_h = computed.content_size().y * inv_scale;
-    let max_scroll = (content_h - visible_h).max(0.0);
-
-    let mut delta_y = match scroll.unit {
-        MouseScrollUnit::Line => -scroll.delta.y * 36.0,
-        MouseScrollUnit::Pixel => -scroll.delta.y,
-    };
-
     let dt = time.delta_secs().min(0.05);
+    let mut extra_dy = 0.0;
     if keys.pressed(KeyCode::ArrowDown) || keys.pressed(KeyCode::KeyS) {
-        delta_y += 280.0 * dt;
+        extra_dy += 280.0 * dt;
     }
     if keys.pressed(KeyCode::ArrowUp) || keys.pressed(KeyCode::KeyW) {
-        delta_y -= 280.0 * dt;
+        extra_dy -= 280.0 * dt;
     }
     if keys.just_pressed(KeyCode::PageDown) {
-        delta_y += visible_h * 0.8;
+        extra_dy += visible_h * 0.8;
     }
     if keys.just_pressed(KeyCode::PageUp) {
-        delta_y -= visible_h * 0.8;
+        extra_dy -= visible_h * 0.8;
     }
 
-    scroll_pos.y = (scroll_pos.y + delta_y).clamp(0.0, max_scroll);
+    let (visible_h, content_h, max_scroll) =
+        apply_vertical_scroll(&scroll, &mut scroll_pos, computed, 36.0, extra_dy);
 
     // Sync scrollbar thumb height and vertical offset.
     if let Ok(mut thumb) = thumb_q.single_mut() {
@@ -822,12 +772,13 @@ pub(super) fn scroll_material_catalog(
 
 pub(super) fn on_catalog_action(
     activate: On<Activate>,
+    modal: Res<ActiveModal>,
     mut catalog_state: ResMut<MaterialCatalogState>,
     mut hotbar: ResMut<PlayerHotbar>,
     mut player_q: Query<&mut Player>,
     action_q: Query<&CatalogAction>,
 ) {
-    if !catalog_state.open {
+    if !modal.is_open(ModalKind::MaterialCatalog) {
         return;
     }
     let Ok(&action) = action_q.get(activate.entity) else {
@@ -860,6 +811,7 @@ pub(super) fn on_catalog_action(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update_catalog_schematic_preview(
     time: Res<Time>,
+    modal: Res<ActiveModal>,
     registry: Res<BlockRegistry>,
     atlas: Res<BlockTextureAtlas>,
     previews: Res<CatalogPreviewTextures>,
@@ -890,7 +842,7 @@ pub(super) fn update_catalog_schematic_preview(
         ),
     >,
 ) {
-    if !catalog_state.open {
+    if !modal.is_open(ModalKind::MaterialCatalog) {
         return;
     }
 
@@ -906,15 +858,18 @@ pub(super) fn update_catalog_schematic_preview(
     if let Some(mut img) = images.get_mut(&previews.schematic_3d)
         && let Some(data) = img.data.as_mut()
     {
-        atlas.render_rotating_schematic(
+        render_rotating_schematic(
+            &atlas,
             data,
             SCHEMATIC_TEX_SIZE,
             def,
-            yaw,
-            pitch,
-            bob,
-            t,
-            true,
+            SchematicRenderParams {
+                yaw,
+                pitch,
+                bob_offset: bob,
+                anim_time: t,
+                draw_backdrop: true,
+            },
         );
     }
 
@@ -923,17 +878,17 @@ pub(super) fn update_catalog_schematic_preview(
         if let Some(mut img) = images.get_mut(&previews.face_top)
             && let Some(data) = img.data.as_mut()
         {
-            atlas.render_orthographic_face(data, def, IVec3::Y);
+            render_orthographic_face(&atlas, data, def, IVec3::Y);
         }
         if let Some(mut img) = images.get_mut(&previews.face_side)
             && let Some(data) = img.data.as_mut()
         {
-            atlas.render_orthographic_face(data, def, IVec3::X);
+            render_orthographic_face(&atlas, data, def, IVec3::X);
         }
         if let Some(mut img) = images.get_mut(&previews.face_bottom)
             && let Some(data) = img.data.as_mut()
         {
-            atlas.render_orthographic_face(data, def, IVec3::NEG_Y);
+            render_orthographic_face(&atlas, data, def, IVec3::NEG_Y);
         }
         catalog_state.last_ortho_block = Some(block_id);
     }
@@ -965,6 +920,7 @@ pub(super) fn update_catalog_schematic_preview(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update_catalog_ui(
+    modal: Res<ActiveModal>,
     mut catalog_state: ResMut<MaterialCatalogState>,
     registry: Res<BlockRegistry>,
     hotbar: Res<PlayerHotbar>,
@@ -1006,7 +962,7 @@ pub(super) fn update_catalog_ui(
     >,
     mut btn_q: Query<(&CatalogAction, &Hovered, Has<Pressed>, &mut BackgroundColor)>,
 ) {
-    if !catalog_state.open {
+    if !modal.is_open(ModalKind::MaterialCatalog) {
         return;
     }
 

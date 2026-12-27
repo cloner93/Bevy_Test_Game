@@ -6,14 +6,15 @@ use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
-use bevy_voxel_game::atmosphere::AtmospherePlugin;
+use bevy_voxel_game::atmosphere::{AtmospherePlugin, LightingSettings, SunLight};
 use bevy_voxel_game::blocks::BlocksPlugin;
+use bevy_voxel_game::core::CorePlugin;
 use bevy_voxel_game::dev_tools::DevToolsPlugin;
 use bevy_voxel_game::exploration::ExplorationPlugin;
 use bevy_voxel_game::interaction::InteractionPlugin;
 use bevy_voxel_game::meshing::MeshingPlugin;
 use bevy_voxel_game::player::PlayerPlugin;
-use bevy_voxel_game::settings_panel::{LightingSettings, SettingsPanelPlugin, SunLight};
+use bevy_voxel_game::settings_panel::SettingsPanelPlugin;
 use bevy_voxel_game::ui::UiPlugin;
 use bevy_voxel_game::wildlife::WildlifePlugin;
 use bevy_voxel_game::world::WorldPlugin;
@@ -73,6 +74,7 @@ fn main() {
             ..default()
         })
         .add_plugins((
+            CorePlugin,
             BlocksPlugin,
             WorldPlugin,
             WorldGenPlugin,

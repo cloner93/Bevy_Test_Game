@@ -4,10 +4,14 @@
 //! frogs, soaring birds, butterflies, fish, and sea turtles) with animated limbs,
 //! head grazing, tail sway, smooth turning, and player-proximity fleeing behavior.
 
+pub mod species;
+
 use bevy::prelude::*;
 
+use crate::core::{GameSet, hash_u32};
 use crate::player::Player;
-use crate::worldgen::{ActiveGenerator, Biome, WorldGenConfig};
+use crate::worldgen::{ActiveGenerator, WorldGenConfig};
+pub use species::{CreatureKind, pick_creature_for_biome};
 
 const MAX_CREATURES: usize = 28;
 const SPAWN_MIN_RADIUS: f32 = 16.0;
@@ -15,30 +19,6 @@ const SPAWN_MAX_RADIUS: f32 = 56.0;
 const DESPAWN_RADIUS: f32 = 76.0;
 const FLEE_TRIGGER_DIST: f32 = 7.5;
 const FLEE_SAFE_DIST: f32 = 17.0;
-
-/// Distinct real-world wildlife archetypes.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum CreatureKind {
-    Deer,
-    Rabbit,
-    Fox,
-    Camel,
-    Frog,
-    Bird,
-    Butterfly,
-    Fish,
-    SeaTurtle,
-}
-
-impl CreatureKind {
-    /// Whether this creature is timid and bolts away when the player gets too close.
-    pub const fn is_timid(self) -> bool {
-        matches!(
-            self,
-            CreatureKind::Deer | CreatureKind::Rabbit | CreatureKind::Fox | CreatureKind::Frog
-        )
-    }
-}
 
 /// High-level autonomous behavior state.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -152,43 +132,6 @@ fn setup_wildlife_assets(
         turtle_shell: mat(0.22, 0.50, 0.32),
         unit_cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
     });
-}
-
-fn pick_creature_for_biome(biome: Biome, roll: u32) -> CreatureKind {
-    match biome {
-        Biome::Plains => match roll % 5 {
-            0 => CreatureKind::Deer,
-            1 => CreatureKind::Rabbit,
-            2 => CreatureKind::Butterfly,
-            3 => CreatureKind::Bird,
-            _ => CreatureKind::Deer,
-        },
-        Biome::Forest => match roll % 5 {
-            0 => CreatureKind::Deer,
-            1 => CreatureKind::Fox,
-            2 => CreatureKind::Rabbit,
-            3 => CreatureKind::Bird,
-            _ => CreatureKind::Butterfly,
-        },
-        Biome::Desert => match roll % 3 {
-            0 | 1 => CreatureKind::Camel,
-            _ => CreatureKind::Bird,
-        },
-        Biome::SnowyPeaks => match roll % 3 {
-            0 => CreatureKind::Fox,
-            1 => CreatureKind::Rabbit,
-            _ => CreatureKind::Bird,
-        },
-        Biome::Swamp => match roll % 3 {
-            0 | 1 => CreatureKind::Frog,
-            _ => CreatureKind::Bird,
-        },
-        Biome::Ocean => match roll % 4 {
-            0 | 1 => CreatureKind::Fish,
-            2 => CreatureKind::SeaTurtle,
-            _ => CreatureKind::Bird,
-        },
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -772,16 +715,6 @@ fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
-#[inline]
-fn hash_u32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7FEB_352D);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846C_A68B);
-    x ^= x >> 16;
-    x
-}
-
 /// Plugin spawning and animating biome-aware articulated voxel wildlife.
 pub struct WildlifePlugin;
 
@@ -791,22 +724,9 @@ impl Plugin for WildlifePlugin {
             .add_systems(Startup, setup_wildlife_assets)
             .add_systems(
                 Update,
-                (spawn_and_recycle_wildlife, update_wildlife_movement).chain(),
+                (spawn_and_recycle_wildlife, update_wildlife_movement)
+                    .chain()
+                    .in_set(GameSet::Presentation),
             );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn biome_wildlife_matches_expected_habitats() {
-        assert_eq!(pick_creature_for_biome(Biome::Desert, 0), CreatureKind::Camel);
-        assert_eq!(pick_creature_for_biome(Biome::Swamp, 0), CreatureKind::Frog);
-        assert_eq!(pick_creature_for_biome(Biome::Ocean, 0), CreatureKind::Fish);
-        assert_eq!(pick_creature_for_biome(Biome::Ocean, 2), CreatureKind::SeaTurtle);
-        assert!(CreatureKind::Deer.is_timid());
-        assert!(!CreatureKind::Camel.is_timid());
     }
 }

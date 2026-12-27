@@ -1,14 +1,18 @@
 //! Minimal HUD: centered crosshair, debug telemetry text, block hotbar, and keyboard helper.
 
 pub mod catalog;
+pub mod schematic;
+pub mod theme;
 
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 
-use crate::blocks::{BlockRegistry, PlayerHotbar};
-use crate::player::{CursorLockState, Player};
+use crate::blocks::BlockRegistry;
+use crate::core::{ActiveModal, CursorLockState, GameSet};
+use crate::player::{Player, PlayerHotbar};
 use crate::world::{VoxelWorld, world_to_chunk_pos};
 pub use catalog::MaterialCatalogState;
+pub use theme::{spawn_key_chip, spawn_key_helper_grid};
 
 /// Tracks whether the gameplay keyboard-shortcut helper card is expanded.
 #[derive(Resource, Debug)]
@@ -45,66 +49,6 @@ struct CursorLockKeyText;
 
 #[derive(Component)]
 struct CursorLockDescText;
-
-/// Spawns a single keycap badge plus action description (reused across HUD, Map, and Settings).
-pub fn spawn_key_chip(parent: &mut ChildSpawnerCommands, key: &str, desc: &str) {
-    parent
-        .spawn(Node {
-            align_items: AlignItems::Center,
-            column_gap: Val::Px(5.0),
-            ..default()
-        })
-        .with_children(|item| {
-            item.spawn((
-                Node {
-                    padding: UiRect::axes(Val::Px(5.0), Val::Px(1.0)),
-                    border: UiRect::all(Val::Px(1.0)),
-                    justify_content: JustifyContent::Center,
-                    align_items: AlignItems::Center,
-                    ..default()
-                },
-                BorderColor::all(Color::srgba(0.62, 0.76, 0.96, 0.55)),
-                BackgroundColor(Color::srgba(0.16, 0.22, 0.34, 0.92)),
-            ))
-            .with_children(|cap| {
-                cap.spawn((
-                    Text::new(key),
-                    TextFont {
-                        font_size: FontSize::Px(10.0),
-                        ..default()
-                    },
-                    TextColor(Color::WHITE),
-                ));
-            });
-
-            item.spawn((
-                Text::new(desc),
-                TextFont {
-                    font_size: FontSize::Px(10.5),
-                    ..default()
-                },
-                TextColor(Color::srgb(0.82, 0.88, 0.96)),
-            ));
-        });
-}
-
-/// Spawns a wrapping row of styled keyboard shortcut badges.
-pub fn spawn_key_helper_grid(parent: &mut ChildSpawnerCommands, entries: &[(&str, &str)]) {
-    parent
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            flex_wrap: FlexWrap::Wrap,
-            column_gap: Val::Px(10.0),
-            row_gap: Val::Px(5.0),
-            align_items: AlignItems::Center,
-            ..default()
-        })
-        .with_children(|grid| {
-            for &(key, desc) in entries {
-                spawn_key_chip(grid, key, desc);
-            }
-        });
-}
 
 fn setup_ui(mut commands: Commands, registry: Res<BlockRegistry>, hotbar: Res<PlayerHotbar>) {
     // Center crosshair (two thin intersecting rectangles).
@@ -361,8 +305,7 @@ fn setup_ui(mut commands: Commands, registry: Res<BlockRegistry>, hotbar: Res<Pl
 fn update_key_helper(
     keys: Res<ButtonInput<KeyCode>>,
     lock_state: Res<CursorLockState>,
-    map_state: Option<Res<crate::exploration::WorldMapState>>,
-    catalog_state: Res<MaterialCatalogState>,
+    modal: Res<ActiveModal>,
     mut helper_state: ResMut<KeyHelperState>,
     mut root_q: Query<
         &mut Node,
@@ -391,7 +334,7 @@ fn update_key_helper(
     mut cursor_key_q: Query<&mut Text, (With<CursorLockKeyText>, Without<CursorLockDescText>)>,
     mut cursor_desc_q: Query<&mut Text, (With<CursorLockDescText>, Without<CursorLockKeyText>)>,
 ) {
-    let modal_open = map_state.is_some_and(|m| m.open) || catalog_state.open;
+    let modal_open = modal.any_open();
     if !modal_open && keys.just_pressed(KeyCode::KeyH) {
         helper_state.expanded = !helper_state.expanded;
     }
@@ -539,8 +482,11 @@ impl Plugin for UiPlugin {
             .add_observer(catalog::on_catalog_action)
             .add_systems(
                 Update,
+                catalog::toggle_material_catalog.in_set(GameSet::Input),
+            )
+            .add_systems(
+                Update,
                 (
-                    catalog::toggle_material_catalog,
                     catalog::sync_catalog_rows_from_registry,
                     catalog::scroll_material_catalog,
                     catalog::update_catalog_ui,
@@ -548,7 +494,8 @@ impl Plugin for UiPlugin {
                     update_hud,
                     update_key_helper,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(GameSet::UiSync),
             );
     }
 }

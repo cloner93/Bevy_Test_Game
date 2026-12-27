@@ -1,24 +1,19 @@
 //! First-person / third-person player controller, articulated avatar, swimming, and AABB collision.
 
 pub mod avatar;
+pub mod collision;
+pub mod inventory;
 
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::blocks::{BlockId, BlockRegistry};
+use crate::core::{ActiveModal, CursorLockState, GameSet, RegenerateWorld, TeleportPlayer};
 use crate::world::{VoxelWorld, world_to_chunk_pos};
-use crate::worldgen::{DefaultTerrainGenerator, WorldGenConfig};
-
-/// Tracks whether the mouse cursor is currently captured for FPS look.
-#[derive(Resource, Default, Debug)]
-pub struct CursorLockState {
-    pub locked: bool,
-    /// True only on the frame the cursor transitioned from unlocked to locked,
-    /// preventing the click-to-capture from also breaking a block.
-    pub just_locked: bool,
-}
+use crate::worldgen::{ActiveGenerator, TerrainGenerator, WorldGenConfig};
+pub use collision::{block_overlaps_aabb, collides_with_world, player_aabb, resolve_axis};
+pub use inventory::{HOTBAR_BLOCKS, PlayerHotbar};
 
 /// Tuning parameters for player movement and collision geometry.
 #[derive(Resource, Clone, Debug)]
@@ -86,23 +81,64 @@ impl Default for Player {
 #[derive(Component, Debug)]
 pub struct PlayerCamera;
 
-/// Returns the world-space axis-aligned bounding box `(min, max)` for a player at `center`.
-#[inline]
-pub fn player_aabb(center: Vec3, half_extents: Vec3) -> (Vec3, Vec3) {
-    (center - half_extents, center + half_extents)
+/// Safely teleports the player to `target_xz`, placing them above surface/sea level.
+pub fn teleport_player_safely(
+    target_xz: Vec2,
+    terrain_gen: &dyn TerrainGenerator,
+    sea_level: i32,
+    half_extents_y: f32,
+    player: &mut Player,
+    tf: &mut Transform,
+) {
+    let wx = target_xz.x.floor() as i32;
+    let wz = target_xz.y.floor() as i32;
+    let surface_y = terrain_gen.surface_height(wx, wz).max(sea_level);
+    tf.translation = Vec3::new(
+        target_xz.x,
+        surface_y as f32 + 1.0 + half_extents_y + 2.0,
+        target_xz.y,
+    );
+    player.velocity = Vec3::ZERO;
+    player.grounded = false;
 }
 
-/// Returns `true` if the block cube `[block_pos, block_pos + 1]` overlaps `(aabb_min, aabb_max)`.
-#[inline]
-pub fn block_overlaps_aabb(block_pos: IVec3, aabb_min: Vec3, aabb_max: Vec3) -> bool {
-    let b_min = block_pos.as_vec3();
-    let b_max = b_min + Vec3::ONE;
-    aabb_min.x < b_max.x
-        && aabb_max.x > b_min.x
-        && aabb_min.y < b_max.y
-        && aabb_max.y > b_min.y
-        && aabb_min.z < b_max.z
-        && aabb_max.z > b_min.z
+fn on_teleport_player(
+    trigger: On<TeleportPlayer>,
+    terrain_gen: Res<ActiveGenerator>,
+    gen_config: Res<WorldGenConfig>,
+    settings: Res<PlayerSettings>,
+    mut player_q: Query<(&mut Player, &mut Transform)>,
+) {
+    if let Ok((mut player, mut tf)) = player_q.single_mut() {
+        teleport_player_safely(
+            trigger.target_xz,
+            terrain_gen.0.as_ref(),
+            gen_config.sea_level,
+            settings.half_extents.y,
+            &mut player,
+            &mut tf,
+        );
+    }
+}
+
+fn on_regenerate_world_reposition(
+    _trigger: On<RegenerateWorld>,
+    gen_config: Res<WorldGenConfig>,
+    settings: Res<PlayerSettings>,
+    mut player_q: Query<(&mut Player, &mut Transform)>,
+) {
+    let new_gen = crate::worldgen::DefaultTerrainGenerator::from_config(&gen_config);
+    if let Ok((mut player, mut tf)) = player_q.single_mut() {
+        let px = tf.translation.x.floor() as i32;
+        let pz = tf.translation.z.floor() as i32;
+        let surface_y = new_gen.surface_height(px, pz).max(gen_config.sea_level);
+        let safe_y = surface_y as f32 + 1.0 + settings.half_extents.y + 1.5;
+        if tf.translation.y < safe_y || !player.fly_mode {
+            tf.translation.y = safe_y;
+        }
+        player.velocity = Vec3::ZERO;
+        player.grounded = false;
+    }
 }
 
 fn spawn_player(
@@ -111,10 +147,10 @@ fn spawn_player(
     mut materials: ResMut<Assets<StandardMaterial>>,
     settings: Res<PlayerSettings>,
     gen_config: Res<WorldGenConfig>,
+    terrain_gen: Res<ActiveGenerator>,
 ) {
-    // Find a dry, non-ocean spawn point above sea level.
-    let generator = DefaultTerrainGenerator::from_config(&gen_config);
-    let spawn_col = generator.find_safe_spawn();
+    // Find a dry, non-ocean spawn point above sea level using the active generator.
+    let spawn_col = terrain_gen.0.find_safe_spawn();
     let spawn_y = spawn_col.y as f32 + settings.half_extents.y + 1.5;
     let view_dist = gen_config.render_distance as f32 * 16.0;
 
@@ -150,41 +186,6 @@ fn spawn_player(
     avatar::spawn_player_avatar(&mut commands, &mut meshes, &mut materials, player_entity);
 }
 
-fn manage_cursor_lock(
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    panel_state: Option<Res<crate::settings_panel::SettingsPanelState>>,
-    map_state: Option<Res<crate::exploration::WorldMapState>>,
-    catalog_state: Option<Res<crate::ui::MaterialCatalogState>>,
-    mut lock_state: ResMut<CursorLockState>,
-    mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
-) {
-    lock_state.just_locked = false;
-    let Ok(mut cursor) = cursor_q.single_mut() else {
-        return;
-    };
-
-    let panel_open = panel_state.is_some_and(|s| s.open);
-    let map_open = map_state.is_some_and(|s| s.open);
-    let catalog_open = catalog_state.is_some_and(|c| c.open);
-
-    if keys.just_pressed(KeyCode::Escape) && lock_state.locked {
-        cursor.grab_mode = CursorGrabMode::None;
-        cursor.visible = true;
-        lock_state.locked = false;
-    } else if mouse.just_pressed(MouseButton::Left)
-        && !lock_state.locked
-        && !panel_open
-        && !map_open
-        && !catalog_open
-    {
-        cursor.grab_mode = CursorGrabMode::Locked;
-        cursor.visible = false;
-        lock_state.locked = true;
-        lock_state.just_locked = true;
-    }
-}
-
 fn player_look(
     lock_state: Res<CursorLockState>,
     motion: Res<AccumulatedMouseMotion>,
@@ -211,6 +212,23 @@ fn player_look(
     cam_tf.rotation = Quat::from_rotation_x(player.pitch);
 }
 
+fn handle_player_mode_toggles(
+    keys: Res<ButtonInput<KeyCode>>,
+    modal: Res<ActiveModal>,
+    mut player_q: Query<&mut Player>,
+) {
+    if modal.any_open() {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyF)
+        && let Ok(mut player) = player_q.single_mut()
+    {
+        player.fly_mode = !player.fly_mode;
+        player.velocity = Vec3::ZERO;
+        player.grounded = false;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn player_movement_and_collision(
     time: Res<Time>,
@@ -218,22 +236,15 @@ fn player_movement_and_collision(
     settings: Res<PlayerSettings>,
     world: Res<VoxelWorld>,
     registry: Res<BlockRegistry>,
-    map_state: Option<Res<crate::exploration::WorldMapState>>,
-    catalog_state: Option<Res<crate::ui::MaterialCatalogState>>,
+    modal: Res<ActiveModal>,
     mut player_q: Query<(&mut Player, &mut Transform)>,
 ) {
-    if map_state.is_some_and(|m| m.open) || catalog_state.is_some_and(|c| c.open) {
+    if modal.any_open() {
         return;
     }
     let Ok((mut player, mut tf)) = player_q.single_mut() else {
         return;
     };
-
-    if keys.just_pressed(KeyCode::KeyF) {
-        player.fly_mode = !player.fly_mode;
-        player.velocity = Vec3::ZERO;
-        player.grounded = false;
-    }
 
     let dt = time.delta_secs().min(0.05);
     let forward = Vec3::new(-player.yaw.sin(), 0.0, -player.yaw.cos());
@@ -339,91 +350,49 @@ fn player_movement_and_collision(
     tf.translation = pos;
 }
 
-fn collides_with_world(
-    world: &VoxelWorld,
-    registry: &BlockRegistry,
-    center: Vec3,
-    half_extents: Vec3,
-) -> bool {
-    let epsilon = 0.0005;
-    let min = (center - half_extents + Vec3::splat(epsilon))
-        .floor()
-        .as_ivec3();
-    let max = (center + half_extents - Vec3::splat(epsilon))
-        .floor()
-        .as_ivec3();
-
-    for y in min.y..=max.y {
-        for z in min.z..=max.z {
-            for x in min.x..=max.x {
-                if registry.is_solid(world.get_block(IVec3::new(x, y, z))) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_axis(
-    coord: f32,
-    velocity: f32,
-    half_extent: f32,
-    axis: usize,
-    world: &VoxelWorld,
-    registry: &BlockRegistry,
-    center: Vec3,
-    half_extents: Vec3,
-) -> f32 {
-    let epsilon = 0.0005;
-    let min = (center - half_extents + Vec3::splat(epsilon))
-        .floor()
-        .as_ivec3();
-    let max = (center + half_extents - Vec3::splat(epsilon))
-        .floor()
-        .as_ivec3();
-
-    let mut resolved = coord;
-    for y in min.y..=max.y {
-        for z in min.z..=max.z {
-            for x in min.x..=max.x {
-                if !registry.is_solid(world.get_block(IVec3::new(x, y, z))) {
-                    continue;
-                }
-                let block_coord = match axis {
-                    0 => x as f32,
-                    1 => y as f32,
-                    _ => z as f32,
-                };
-                if velocity > 0.0 {
-                    resolved = resolved.min(block_coord - half_extent - epsilon);
-                } else if velocity < 0.0 {
-                    resolved = resolved.max(block_coord + 1.0 + half_extent + epsilon);
-                }
-            }
-        }
-    }
-    resolved
-}
-
-/// Plugin handling player spawning, cursor lock, mouse look, and collision physics.
+/// Plugin handling player spawning, hotbar, mouse look, collision physics, and avatar.
 pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CursorLockState>()
-            .init_resource::<PlayerSettings>()
+        app.init_resource::<PlayerSettings>()
+            .init_resource::<PlayerHotbar>()
+            .add_observer(on_teleport_player)
+            .add_observer(on_regenerate_world_reposition)
             .add_systems(Startup, spawn_player)
             .add_systems(
                 Update,
-                (
-                    manage_cursor_lock,
-                    player_look,
-                    player_movement_and_collision,
-                    avatar::update_player_avatar_and_camera,
-                )
-                    .chain(),
+                (player_look, handle_player_mode_toggles)
+                    .chain()
+                    .in_set(GameSet::Gameplay),
+            )
+            .add_systems(FixedUpdate, player_movement_and_collision)
+            .add_systems(
+                Update,
+                avatar::update_player_avatar_and_camera.in_set(GameSet::Presentation),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worldgen::DefaultTerrainGenerator;
+
+    #[test]
+    fn teleport_player_safely_places_player_above_terrain() {
+        let terrain_gen = DefaultTerrainGenerator::new(42, 12, 22.0, 0.011);
+        let mut player = Player::default();
+        let mut tf = Transform::default();
+        teleport_player_safely(
+            Vec2::new(120.0, -80.0),
+            &terrain_gen,
+            12,
+            0.9,
+            &mut player,
+            &mut tf,
+        );
+        let expected_floor = terrain_gen.surface_height(120, -80).max(12) as f32;
+        assert!(tf.translation.y > expected_floor + 1.0);
     }
 }

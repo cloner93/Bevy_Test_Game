@@ -2,8 +2,11 @@
 
 use bevy::prelude::*;
 
-use crate::blocks::{BlockId, BlockRegistry, PlayerHotbar};
-use crate::player::{CursorLockState, Player, PlayerCamera, PlayerSettings, block_overlaps_aabb, player_aabb};
+use crate::blocks::{BlockId, BlockRegistry};
+use crate::core::{BlockChanged, CursorLockState, GameSet};
+use crate::player::{
+    Player, PlayerCamera, PlayerHotbar, PlayerSettings, block_overlaps_aabb, player_aabb,
+};
 use crate::world::VoxelWorld;
 
 /// Maximum reach distance for breaking and placing blocks.
@@ -214,6 +217,7 @@ fn handle_block_editing(
     hotbar: Res<PlayerHotbar>,
     settings: Res<PlayerSettings>,
     mut world: ResMut<VoxelWorld>,
+    mut block_changed: MessageWriter<BlockChanged>,
     mut player_q: Query<(&mut Player, &Transform)>,
 ) {
     if !lock_state.locked || lock_state.just_locked {
@@ -228,8 +232,12 @@ fn handle_block_editing(
 
     if mouse.just_pressed(MouseButton::Left) {
         let block = world.get_block(hit.block_pos);
-        if registry.get(block).is_breakable {
-            world.set_block(hit.block_pos, BlockId::AIR);
+        if registry.get(block).is_breakable && world.set_block(hit.block_pos, BlockId::AIR) {
+            block_changed.write(BlockChanged {
+                pos: hit.block_pos,
+                old: block,
+                new: BlockId::AIR,
+            });
             player.swing_timer = 0.28;
         }
     } else if mouse.just_pressed(MouseButton::Right) && hit.face_normal != IVec3::ZERO {
@@ -244,8 +252,15 @@ fn handle_block_editing(
             }
         }
 
-        world.set_block(target_pos, place_block);
-        player.swing_timer = 0.28;
+        let prev = world.get_block(target_pos);
+        if world.set_block(target_pos, place_block) {
+            block_changed.write(BlockChanged {
+                pos: target_pos,
+                old: prev,
+                new: place_block,
+            });
+            player.swing_timer = 0.28;
+        }
     }
 }
 
@@ -254,16 +269,18 @@ pub struct InteractionPlugin;
 
 impl Plugin for InteractionPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TargetedBlock>().add_systems(
-            Update,
-            (
-                handle_hotbar_selection,
-                update_targeted_block,
-                handle_block_editing,
-                draw_target_highlight,
+        app.init_resource::<TargetedBlock>()
+            .add_systems(
+                Update,
+                (
+                    handle_hotbar_selection,
+                    update_targeted_block,
+                    handle_block_editing,
+                )
+                    .chain()
+                    .in_set(GameSet::Gameplay),
             )
-                .chain(),
-        );
+            .add_systems(Update, draw_target_highlight.in_set(GameSet::Presentation));
     }
 }
 

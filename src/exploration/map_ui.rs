@@ -1,24 +1,25 @@
 //! Compass bar, discovery toast banner, live minimap, and fullscreen interactive World Map.
 
-use bevy::asset::RenderAssetUsages;
-use bevy::image::ImageSampler;
 use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::ui::{Pressed, UiGlobalTransform};
 use bevy::ui_widgets::{Activate, Button as UiButton};
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::window::PrimaryWindow;
 
 use crate::blocks::BlockRegistry;
-use crate::dev_tools::{DevToolsState, teleport_player_safely};
+use crate::core::{ActiveModal, ModalKind, TeleportPlayer};
+use crate::dev_tools::DevToolsState;
+use crate::exploration::map_renderer::render_map_buffer;
 use crate::exploration::{
     ExplorationState, MAP_CELL_SIZE, Waypoint, WorldMapState, cardinal_label_for_delta,
     relative_bearing, world_xz_to_cell,
 };
-use crate::player::{CursorLockState, Player, PlayerSettings};
-use crate::settings_panel::SettingsPanelState;
-use crate::worldgen::{ActiveGenerator, Biome, TerrainGenerator, WorldGenConfig};
+use crate::player::Player;
+use crate::ui::theme::{
+    BTN_ACCENT, BTN_NORMAL, PANEL_BG, SECTION_COLOR, button_bg_color, create_nearest_rgba_image,
+};
+use crate::worldgen::{ActiveGenerator, Biome};
 
 const MINIMAP_TEX_SIZE: usize = 80;
 const MINIMAP_DISPLAY_PX: f32 = 160.0;
@@ -31,14 +32,6 @@ const COMPASS_FOV_RAD: f32 = std::f32::consts::FRAC_PI_2; // ±90 deg visible al
 
 const LANDMARK_LIST_SLOTS: usize = 7;
 const COMPASS_LANDMARK_SLOTS: usize = 3;
-
-const PANEL_BG: Color = Color::srgba(0.05, 0.07, 0.11, 0.90);
-const BTN_NORMAL: Color = Color::srgba(0.16, 0.21, 0.30, 0.95);
-const BTN_HOVER: Color = Color::srgba(0.25, 0.33, 0.46, 0.98);
-const BTN_PRESS: Color = Color::srgba(0.35, 0.45, 0.62, 1.0);
-const BTN_ACCENT: Color = Color::srgba(0.17, 0.48, 0.31, 0.96);
-const BTN_ACCENT_HOVER: Color = Color::srgba(0.24, 0.60, 0.39, 1.0);
-const SECTION_COLOR: Color = Color::srgb(0.62, 0.80, 1.0);
 
 /// Texture handles backing the live minimap and fullscreen World Map images.
 #[derive(Resource, Clone)]
@@ -125,19 +118,7 @@ impl MapAction {
 pub(super) struct LandmarkSlotText(usize);
 
 fn create_map_image(size: usize) -> Image {
-    let mut image = Image::new_fill(
-        Extent3d {
-            width: size as u32,
-            height: size as u32,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        &[13, 17, 25, 245],
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    image.sampler = ImageSampler::nearest();
-    image
+    create_nearest_rgba_image(size, size, [13, 17, 25, 245])
 }
 
 pub(super) fn setup_exploration_ui(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
@@ -755,49 +736,26 @@ fn spawn_half_button(parent: &mut ChildSpawnerCommands, label: &str, action: Map
         });
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn toggle_world_map(
     keys: Res<ButtonInput<KeyCode>>,
+    mut modal: ResMut<ActiveModal>,
     mut map_state: ResMut<WorldMapState>,
-    mut panel_state: Option<ResMut<SettingsPanelState>>,
-    mut catalog_state: Option<ResMut<crate::ui::MaterialCatalogState>>,
-    mut lock_state: ResMut<CursorLockState>,
     mut exploration: ResMut<ExplorationState>,
     mut root_q: Query<&mut Node, With<WorldMapRoot>>,
-    mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    let toggle_m = keys.just_pressed(KeyCode::KeyM);
-    let close_esc = keys.just_pressed(KeyCode::Escape) && map_state.open && !lock_state.locked;
-
-    if !toggle_m && !close_esc {
-        return;
+    if keys.just_pressed(KeyCode::KeyM) && modal.toggle(ModalKind::WorldMap) {
+        map_state.pan_offset_cells = Vec2::ZERO;
+        exploration.map_dirty = true;
     }
 
-    let next_open = if close_esc { false } else { !map_state.open };
-    map_state.open = next_open;
-
     if let Ok(mut node) = root_q.single_mut() {
-        node.display = if next_open {
+        let target = if modal.is_open(ModalKind::WorldMap) {
             Display::Flex
         } else {
             Display::None
         };
-    }
-
-    if next_open {
-        map_state.pan_offset_cells = Vec2::ZERO;
-        exploration.map_dirty = true;
-        if let Some(panel) = panel_state.as_mut() {
-            panel.open = false;
-        }
-        if let Some(catalog) = catalog_state.as_mut() {
-            catalog.open = false;
-        }
-        lock_state.locked = false;
-        lock_state.just_locked = false;
-        if let Ok(mut cursor) = cursor_q.single_mut() {
-            cursor.grab_mode = CursorGrabMode::None;
-            cursor.visible = true;
+        if node.display != target {
+            node.display = target;
         }
     }
 }
@@ -808,6 +766,7 @@ pub(super) fn handle_world_map_controls(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     scroll: Res<AccumulatedMouseScroll>,
+    modal: Res<ActiveModal>,
     mut map_state: ResMut<WorldMapState>,
     mut exploration: ResMut<ExplorationState>,
     dev_tools: Option<Res<DevToolsState>>,
@@ -817,7 +776,7 @@ pub(super) fn handle_world_map_controls(
     canvas_q: Query<(&ComputedNode, &UiGlobalTransform), With<WorldMapCanvas>>,
     mut cursor_text_q: Query<&mut Text, With<MapCursorInfoText>>,
 ) {
-    if !map_state.open {
+    if !modal.is_open(ModalKind::WorldMap) {
         return;
     }
 
@@ -938,22 +897,22 @@ pub(super) fn handle_world_map_controls(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn on_map_button_activate(
     activate: On<Activate>,
+    mut commands: Commands,
+    modal: Res<ActiveModal>,
     terrain_gen: Res<ActiveGenerator>,
-    gen_config: Res<WorldGenConfig>,
-    player_settings: Res<PlayerSettings>,
     dev_tools: Option<Res<DevToolsState>>,
     mut map_state: ResMut<WorldMapState>,
     mut exploration: ResMut<ExplorationState>,
-    mut player_q: Query<(&mut Player, &mut Transform)>,
+    player_q: Query<&Transform, With<Player>>,
     action_q: Query<&MapAction>,
 ) {
-    if !map_state.open {
+    if !modal.is_open(ModalKind::WorldMap) {
         return;
     }
     let Ok(&action) = action_q.get(activate.entity) else {
         return;
     };
-    let Ok((mut player, mut player_tf)) = player_q.single_mut() else {
+    let Ok(player_tf) = player_q.single() else {
         return;
     };
     let player_xz = Vec2::new(player_tf.translation.x, player_tf.translation.z);
@@ -974,14 +933,9 @@ pub(super) fn on_map_button_activate(
             if dev_tools.as_deref().is_some_and(|d| d.enabled)
                 && let Some(wp) = &exploration.custom_waypoint
             {
-                teleport_player_safely(
-                    wp.world_xz,
-                    terrain_gen.0.as_ref(),
-                    gen_config.sea_level,
-                    player_settings.half_extents.y,
-                    &mut player,
-                    &mut player_tf,
-                );
+                commands.trigger(TeleportPlayer {
+                    target_xz: wp.world_xz,
+                });
                 map_state.pan_offset_cells = Vec2::ZERO;
                 exploration.map_dirty = true;
             }
@@ -1012,39 +966,22 @@ pub(super) fn on_map_button_activate(
 }
 
 pub(super) fn update_map_button_visuals(
-    map_state: Res<WorldMapState>,
+    modal: Res<ActiveModal>,
     mut btn_q: Query<(&MapAction, &Hovered, Has<Pressed>, &mut BackgroundColor)>,
 ) {
-    if !map_state.open {
+    if !modal.is_open(ModalKind::WorldMap) {
         return;
     }
     for (&action, hovered, pressed, mut bg) in &mut btn_q {
-        let base = if action.is_accent() {
-            BTN_ACCENT
-        } else {
-            BTN_NORMAL
-        };
-        let hover = if action.is_accent() {
-            BTN_ACCENT_HOVER
-        } else {
-            BTN_HOVER
-        };
-        *bg = BackgroundColor(if pressed {
-            BTN_PRESS
-        } else if hovered.get() {
-            hover
-        } else {
-            base
-        });
+        *bg = BackgroundColor(button_bg_color(action.is_accent(), hovered.get(), pressed));
     }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update_map_textures(
     time: Res<Time>,
+    modal: Res<ActiveModal>,
     map_state: Res<WorldMapState>,
-    panel_state: Option<Res<SettingsPanelState>>,
-    catalog_state: Option<Res<crate::ui::MaterialCatalogState>>,
     dev_tools: Option<Res<DevToolsState>>,
     terrain_gen: Res<ActiveGenerator>,
     registry: Res<BlockRegistry>,
@@ -1060,17 +997,17 @@ pub(super) fn update_map_textures(
         return;
     };
 
-    let panel_open = panel_state.is_some_and(|s| s.open);
-    let catalog_open = catalog_state.is_some_and(|c| c.open);
+    let map_open = modal.is_open(ModalKind::WorldMap);
+    let any_open = modal.any_open();
     if let Ok(mut node) = minimap_root_q.single_mut() {
-        node.display = if panel_open || map_state.open || catalog_open {
+        node.display = if any_open {
             Display::None
         } else {
             Display::Flex
         };
     }
     if let Ok(mut node) = worldmap_root_q.single_mut() {
-        node.display = if map_state.open {
+        node.display = if map_open {
             Display::Flex
         } else {
             Display::None
@@ -1085,9 +1022,7 @@ pub(super) fn update_map_textures(
     let dev_reveal = dev_ref.is_some_and(|d| d.enabled && d.reveal_full_map);
 
     // Re-render minimap texture every frame while visible (tiny 80x80 buffer keeps arrow crisp).
-    if !panel_open
-        && !map_state.open
-        && !catalog_open
+    if !any_open
         && let Some(mut img) = images.get_mut(&textures.minimap_handle)
         && let Some(data) = img.data.as_mut()
     {
@@ -1111,7 +1046,7 @@ pub(super) fn update_map_textures(
 
     // Re-render fullscreen World Map texture when dirty or when scanning pulse animates.
     let should_redraw_world =
-        map_state.open && (exploration.map_dirty || exploration.scanned_signal.is_some());
+        map_open && (exploration.map_dirty || exploration.scanned_signal.is_some());
     if should_redraw_world
         && let Some(mut img) = images.get_mut(&textures.worldmap_handle)
         && let Some(data) = img.data.as_mut()
@@ -1247,7 +1182,7 @@ pub(super) fn update_compass_bar(
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update_discovery_toast_and_sidebar(
-    map_state: Res<WorldMapState>,
+    modal: Res<ActiveModal>,
     exploration: Res<ExplorationState>,
     dev_tools: Option<Res<DevToolsState>>,
     player_q: Query<&Transform, With<Player>>,
@@ -1344,7 +1279,7 @@ pub(super) fn update_discovery_toast_and_sidebar(
         }
     }
 
-    if !map_state.open {
+    if !modal.is_open(ModalKind::WorldMap) {
         return;
     }
 
@@ -1413,224 +1348,4 @@ pub(super) fn update_discovery_toast_and_sidebar(
             **txt = format!("★ {} ({:.0}m)", lm.name, dist);
         }
     }
-}
-
-/// Renders the fog-of-war terrain (or full dev reveal), hillshade, movement trail,
-/// landmarks, scan ring, waypoint, and player arrow.
-#[allow(clippy::too_many_arguments)]
-pub fn render_map_buffer(
-    buf: &mut [u8],
-    size: usize,
-    center_cell: Vec2,
-    cells_per_pixel: f32,
-    state: &ExplorationState,
-    player_xz: Vec2,
-    player_yaw: f32,
-    pulse_phase: f32,
-    dev_tools: Option<&DevToolsState>,
-    dev_world_sampler: Option<(&dyn TerrainGenerator, &BlockRegistry)>,
-) {
-    let half = size as f32 * 0.5;
-    let max_i = size as i32 - 1;
-
-    for py in 0..size {
-        let cell_z = (center_cell.y + (py as f32 - half) * cells_per_pixel).floor() as i32;
-        for px in 0..size {
-            let cell_x = (center_cell.x + (px as f32 - half) * cells_per_pixel).floor() as i32;
-            let key = IVec2::new(cell_x, cell_z);
-
-            let rgba = if let Some(cell) = state.explored_cells.get(&key) {
-                let mut c = cell.color;
-                // NW-to-SE hillshade for crisp topographic readability.
-                if let Some(nw) = state.explored_cells.get(&IVec2::new(cell_x - 1, cell_z - 1)) {
-                    let dh = cell.height - nw.height;
-                    let shade: i32 = if dh > 0 {
-                        14.min(dh as i32 * 6)
-                    } else if dh < 0 {
-                        (-14).max(dh as i32 * 6)
-                    } else {
-                        0
-                    };
-                    c[0] = (c[0] as i32 + shade).clamp(0, 255) as u8;
-                    c[1] = (c[1] as i32 + shade).clamp(0, 255) as u8;
-                    c[2] = (c[2] as i32 + shade).clamp(0, 255) as u8;
-                }
-
-                // Soft fog-edge vignette around unexplored borders (skipped in dev full-map mode).
-                if dev_world_sampler.is_none() {
-                    let touches_fog =
-                        !state.explored_cells.contains_key(&IVec2::new(cell_x - 1, cell_z))
-                            || !state.explored_cells.contains_key(&IVec2::new(cell_x + 1, cell_z))
-                            || !state.explored_cells.contains_key(&IVec2::new(cell_x, cell_z - 1))
-                            || !state.explored_cells.contains_key(&IVec2::new(cell_x, cell_z + 1));
-                    if touches_fog {
-                        c[0] = (c[0] as u16 * 78 / 100) as u8;
-                        c[1] = (c[1] as u16 * 78 / 100) as u8;
-                        c[2] = (c[2] as u16 * 78 / 100) as u8;
-                    }
-                }
-                c
-            } else if let Some((terrain_gen, registry)) = dev_world_sampler {
-                // Developer Mode: reveal unexplored terrain directly with subtle desaturation so
-                // explored vs unexplored regions are still distinguishable.
-                let wx = cell_x * MAP_CELL_SIZE + MAP_CELL_SIZE / 2;
-                let wz = cell_z * MAP_CELL_SIZE + MAP_CELL_SIZE / 2;
-                let (_, block, _) = terrain_gen.map_surface_sample(wx, wz);
-                let mut c = registry.map_color_rgba8(block);
-                c[0] = (c[0] as u16 * 82 / 100) as u8;
-                c[1] = (c[1] as u16 * 82 / 100) as u8;
-                c[2] = (c[2] as u16 * 86 / 100) as u8;
-                c
-            } else if cell_x.rem_euclid(16) == 0 || cell_z.rem_euclid(16) == 0 {
-                [20, 26, 38, 245]
-            } else {
-                [13, 17, 25, 245]
-            };
-
-            let off = (py * size + px) * 4;
-            buf[off..off + 4].copy_from_slice(&rgba);
-        }
-    }
-
-    let to_pixel = |world_xz: Vec2| -> (i32, i32) {
-        let cell = world_xz / (MAP_CELL_SIZE as f32);
-        let px = ((cell.x - center_cell.x) / cells_per_pixel + half).round() as i32;
-        let py = ((cell.y - center_cell.y) / cells_per_pixel + half).round() as i32;
-        (px, py)
-    };
-
-    // Developer Mode: plot movement trail breadcrumbs onto the map.
-    if let Some(dev) = dev_tools
-        && dev.enabled
-        && dev.show_movement_trail
-    {
-        for pt in &dev.trail {
-            let (tx, ty) = to_pixel(Vec2::new(pt.x, pt.z));
-            if (0..=max_i).contains(&tx) && (0..=max_i).contains(&ty) {
-                set_px(buf, size, tx, ty, [62, 246, 158, 255]);
-            }
-        }
-    }
-
-    // Developer Mode: show ALL undiscovered landmarks in visible map bounds (magenta diamonds).
-    if let Some((terrain_gen, _)) = dev_world_sampler {
-        let span_blocks = (half * cells_per_pixel * MAP_CELL_SIZE as f32).ceil() as i32 + 32;
-        let center_w = (center_cell * MAP_CELL_SIZE as f32).as_ivec2();
-        let min_xz = IVec2::new(center_w.x - span_blocks, center_w.y - span_blocks);
-        let max_xz = IVec2::new(center_w.x + span_blocks, center_w.y + span_blocks);
-        for lm in terrain_gen.landmarks_in_bounds(min_xz, max_xz) {
-            if state.discovered_landmarks.contains_key(&lm.region) {
-                continue;
-            }
-            let (lx, ly) = to_pixel(Vec2::new(lm.position.x as f32 + 0.5, lm.position.z as f32 + 0.5));
-            if lx >= -4 && lx <= max_i + 4 && ly >= -4 && ly <= max_i + 4 {
-                draw_diamond(buf, size, lx, ly, 3, [24, 10, 26, 255]);
-                draw_diamond(buf, size, lx, ly, 2, [248, 104, 236, 255]);
-            }
-        }
-    }
-
-    // Discovered landmarks (gold diamond with dark outline).
-    for lm in state.discovered_landmarks.values() {
-        let (lx, ly) = to_pixel(Vec2::new(lm.position.x as f32 + 0.5, lm.position.z as f32 + 0.5));
-        if lx >= -4 && lx <= max_i + 4 && ly >= -4 && ly <= max_i + 4 {
-            draw_diamond(buf, size, lx, ly, 4, [20, 18, 10, 255]);
-            draw_diamond(buf, size, lx, ly, 3, [255, 212, 64, 255]);
-        }
-    }
-
-    // Active scanner signal (pulsing amber ring, clamped to edges when out of view).
-    if let Some(sig) = &state.scanned_signal {
-        let (sx, sy) = to_pixel(Vec2::new(
-            sig.landmark.position.x as f32 + 0.5,
-            sig.landmark.position.z as f32 + 0.5,
-        ));
-        let cx = sx.clamp(5, max_i - 5);
-        let cy = sy.clamp(5, max_i - 5);
-        let radius = 4 + ((pulse_phase.sin() * 0.5 + 0.5) * 3.0).round() as i32;
-        draw_ring(buf, size, cx, cy, radius, [255, 150, 42, 255]);
-        draw_diamond(buf, size, cx, cy, 2, [255, 198, 92, 255]);
-    }
-
-    // Custom waypoint (cyan diamond, clamped to edges when outside minimap).
-    if let Some(wp) = &state.custom_waypoint {
-        let (wx, wy) = to_pixel(wp.world_xz);
-        let cx = wx.clamp(4, max_i - 4);
-        let cy = wy.clamp(4, max_i - 4);
-        draw_diamond(buf, size, cx, cy, 4, [12, 28, 34, 255]);
-        draw_diamond(buf, size, cx, cy, 3, [64, 238, 255, 255]);
-    }
-
-    // Player directional arrow pointing along yaw forward vector.
-    let (px, py) = to_pixel(player_xz);
-    let forward = Vec2::new(-player_yaw.sin(), -player_yaw.cos());
-    draw_arrow(buf, size, px, py, forward);
-}
-
-#[inline]
-fn set_px(buf: &mut [u8], size: usize, x: i32, y: i32, color: [u8; 4]) {
-    if x >= 0 && y >= 0 && (x as usize) < size && (y as usize) < size {
-        let off = (y as usize * size + x as usize) * 4;
-        buf[off..off + 4].copy_from_slice(&color);
-    }
-}
-
-fn draw_diamond(buf: &mut [u8], size: usize, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
-    for dy in -r..=r {
-        for dx in -r..=r {
-            if dx.abs() + dy.abs() <= r {
-                set_px(buf, size, cx + dx, cy + dy, color);
-            }
-        }
-    }
-}
-
-fn draw_ring(buf: &mut [u8], size: usize, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
-    for dy in -r..=r {
-        for dx in -r..=r {
-            let d = dx * dx + dy * dy;
-            if d >= (r - 1) * (r - 1) && d <= r * r + 1 {
-                set_px(buf, size, cx + dx, cy + dy, color);
-            }
-        }
-    }
-}
-
-fn draw_arrow(buf: &mut [u8], size: usize, cx: i32, cy: i32, dir: Vec2) {
-    let f = dir.normalize_or(Vec2::NEG_Y);
-    let r = Vec2::new(-f.y, f.x);
-    let tip = Vec2::new(cx as f32, cy as f32) + f * 5.0;
-    let left = Vec2::new(cx as f32, cy as f32) - f * 3.0 - r * 3.0;
-    let right = Vec2::new(cx as f32, cy as f32) - f * 3.0 + r * 3.0;
-
-    // Dark outline pass then bright white fill pass.
-    for dy in -5..=5 {
-        for dx in -5..=5 {
-            let p = Vec2::new((cx + dx) as f32, (cy + dy) as f32);
-            if point_in_triangle(p, tip, left, right) {
-                set_px(buf, size, cx + dx, cy + dy, [15, 20, 28, 255]);
-            }
-        }
-    }
-    let tip_in = Vec2::new(cx as f32, cy as f32) + f * 3.8;
-    let left_in = Vec2::new(cx as f32, cy as f32) - f * 2.0 - r * 2.0;
-    let right_in = Vec2::new(cx as f32, cy as f32) - f * 2.0 + r * 2.0;
-    for dy in -4..=4 {
-        for dx in -4..=4 {
-            let p = Vec2::new((cx + dx) as f32, (cy + dy) as f32);
-            if point_in_triangle(p, tip_in, left_in, right_in) {
-                set_px(buf, size, cx + dx, cy + dy, [255, 255, 255, 255]);
-            }
-        }
-    }
-}
-
-#[inline]
-fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
-    let s1 = (p - b).perp_dot(a - b);
-    let s2 = (p - c).perp_dot(b - c);
-    let s3 = (p - a).perp_dot(c - a);
-    let has_neg = s1 < 0.0 || s2 < 0.0 || s3 < 0.0;
-    let has_pos = s1 > 0.0 || s2 > 0.0 || s3 > 0.0;
-    !(has_neg && has_pos)
 }

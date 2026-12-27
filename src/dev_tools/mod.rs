@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 
 use bevy::prelude::*;
 
-use crate::exploration::ExplorationState;
+use crate::core::{ExplorationDirty, GameSet};
 use crate::player::Player;
 use crate::wildlife::{AiState, Wildlife};
 use crate::world::{CHUNK_SIZE_I32, world_to_chunk_pos};
-use crate::worldgen::{ActiveGenerator, TerrainGenerator};
+use crate::worldgen::ActiveGenerator;
 
 const MAX_TRAIL_POINTS: usize = 400;
 const MIN_TRAIL_STEP_SQ: f32 = 1.2 * 1.2;
@@ -65,37 +65,14 @@ impl DevToolsState {
     }
 }
 
-/// Safely teleports the player to `target_xz`, placing them above surface/sea level.
-pub fn teleport_player_safely(
-    target_xz: Vec2,
-    terrain_gen: &dyn TerrainGenerator,
-    sea_level: i32,
-    half_extents_y: f32,
-    player: &mut Player,
-    tf: &mut Transform,
-) {
-    let wx = target_xz.x.floor() as i32;
-    let wz = target_xz.y.floor() as i32;
-    let surface_y = terrain_gen.surface_height(wx, wz).max(sea_level);
-    tf.translation = Vec3::new(
-        target_xz.x,
-        surface_y as f32 + 1.0 + half_extents_y + 2.0,
-        target_xz.y,
-    );
-    player.velocity = Vec3::ZERO;
-    player.grounded = false;
-}
-
 fn toggle_dev_mode_shortcut(
     keys: Res<ButtonInput<KeyCode>>,
     mut dev: ResMut<DevToolsState>,
-    mut exploration: Option<ResMut<ExplorationState>>,
+    mut dirty: MessageWriter<ExplorationDirty>,
 ) {
     if keys.just_pressed(KeyCode::F3) {
         dev.enabled = !dev.enabled;
-        if let Some(exp) = exploration.as_mut() {
-            exp.map_dirty = true;
-        }
+        dirty.write(ExplorationDirty);
     }
 }
 
@@ -193,22 +170,20 @@ pub struct DevToolsPlugin;
 
 impl Plugin for DevToolsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DevToolsState>().add_systems(
-            Update,
-            (
-                toggle_dev_mode_shortcut,
-                record_movement_trail,
-                draw_dev_gizmos,
-            )
-                .chain(),
-        );
+        app.init_resource::<DevToolsState>()
+            .add_systems(Update, toggle_dev_mode_shortcut.in_set(GameSet::Gameplay))
+            .add_systems(
+                Update,
+                (record_movement_trail, draw_dev_gizmos)
+                    .chain()
+                    .in_set(GameSet::Presentation),
+            );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worldgen::DefaultTerrainGenerator;
 
     #[test]
     fn trail_records_spaced_points_and_caps_length() {
@@ -224,15 +199,5 @@ mod tests {
             dev.push_trail_point(Vec3::new(i as f32 * 5.0, 0.0, 0.0));
         }
         assert_eq!(dev.trail.len(), MAX_TRAIL_POINTS);
-    }
-
-    #[test]
-    fn teleport_player_safely_places_player_above_terrain() {
-        let terrain_gen = DefaultTerrainGenerator::new(42, 12, 22.0, 0.011);
-        let mut player = Player::default();
-        let mut tf = Transform::default();
-        teleport_player_safely(Vec2::new(120.0, -80.0), &terrain_gen, 12, 0.9, &mut player, &mut tf);
-        let expected_floor = terrain_gen.surface_height(120, -80).max(12) as f32;
-        assert!(tf.translation.y > expected_floor + 1.0);
     }
 }

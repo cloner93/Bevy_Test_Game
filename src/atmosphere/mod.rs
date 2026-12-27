@@ -1,13 +1,16 @@
 //! Living sky & weather: automated day/night cycle, sun, moon, twinkling stars,
 //! aurora borealis, drifting 3D voxel clouds, rain/snow/sandstorm particles, lightning, and fireflies.
 
+pub mod lighting;
+
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 
+use crate::core::{ActiveModal, GameSet, hash_u32};
 use crate::exploration::ExplorationState;
 use crate::player::Player;
-use crate::settings_panel::LightingSettings;
 use crate::worldgen::Biome;
+pub use lighting::{LightingSettings, SunLight, sky_color_for_elevation};
 
 /// Active weather condition (can cycle automatically or manually via `G` / Settings Panel).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
@@ -312,8 +315,12 @@ fn setup_atmosphere(
 
 fn handle_weather_shortcut(
     keys: Res<ButtonInput<KeyCode>>,
+    modal: Res<ActiveModal>,
     mut atm: ResMut<AtmosphereState>,
 ) {
+    if modal.any_open() {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyG) {
         atm.weather = atm.weather.next();
     }
@@ -578,31 +585,24 @@ fn update_sky_and_weather_visuals(
     }
 }
 
-#[inline]
-fn hash_u32(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7FEB_352D);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846C_A68B);
-    x ^= x >> 16;
-    x
-}
-
-/// Plugin providing the living sky, automated day/night cycle, clouds, and weather.
+/// Plugin providing lighting, living sky, automated day/night cycle, clouds, and weather.
 pub struct AtmospherePlugin;
 
 impl Plugin for AtmospherePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AtmosphereState>()
+            .init_resource::<LightingSettings>()
             .add_systems(Startup, setup_atmosphere)
+            .add_systems(Update, handle_weather_shortcut.in_set(GameSet::Gameplay))
             .add_systems(
                 Update,
                 (
-                    handle_weather_shortcut,
                     update_day_night_and_lighting,
+                    lighting::apply_lighting_settings,
                     update_sky_and_weather_visuals,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(GameSet::Presentation),
             );
     }
 }
