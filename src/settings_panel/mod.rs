@@ -6,9 +6,11 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::ui::Pressed;
+use bevy::ui::{Pressed, ScrollPosition};
 use bevy::ui_widgets::{Activate, Button as UiButton};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
@@ -32,6 +34,10 @@ pub struct SunLight;
 /// Marker component attached to the root node of the settings panel.
 #[derive(Component, Debug)]
 struct SettingsPanelRoot;
+
+/// Collapsible container holding Developer Mode toggles & quick actions.
+#[derive(Component, Debug)]
+struct DevOptionsContainer;
 
 /// Tracks whether the live settings panel is currently open.
 #[derive(Resource, Default, Debug)]
@@ -126,6 +132,17 @@ enum SettingAction {
     AmbientDec,
     AmbientInc,
     ToggleShadows,
+    ToggleDayNight,
+    CycleWeather,
+    ToggleDevMode,
+    ToggleDevFullMap,
+    ToggleDevTrail,
+    ToggleDevChunkBorders,
+    ToggleDevEntityDebug,
+    DevTeleportWaypoint,
+    DevTeleportSettlement,
+    DevDiscoverAllBiomes,
+    DevClearTrail,
     ResetDefaults,
 }
 
@@ -151,12 +168,20 @@ enum ValueLabel {
     SunLight,
     Ambient,
     Shadows,
+    DayNight,
+    Weather,
+    DevMode,
+    DevFullMap,
+    DevTrail,
+    DevChunkBorders,
+    DevEntityDebug,
 }
 
 fn setup_settings_panel(mut commands: Commands) {
     commands
         .spawn((
             SettingsPanelRoot,
+            ScrollPosition::default(),
             GlobalZIndex(10),
             Node {
                 position_type: PositionType::Absolute,
@@ -309,9 +334,108 @@ fn setup_settings_panel(mut commands: Commands) {
                 ValueLabel::Shadows,
                 SettingAction::ToggleShadows,
             );
+            spawn_toggle_row(
+                panel,
+                "Day/Night",
+                ValueLabel::DayNight,
+                SettingAction::ToggleDayNight,
+            );
+            spawn_toggle_row(
+                panel,
+                "Weather",
+                ValueLabel::Weather,
+                SettingAction::CycleWeather,
+            );
 
             // Footer reset
             spawn_full_button(panel, "Reset Physics & Lighting", SettingAction::ResetDefaults);
+
+            // --- Developer Mode ---
+            spawn_section_header(panel, "DEVELOPER MODE (F3)");
+            spawn_toggle_row(
+                panel,
+                "Developer Mode",
+                ValueLabel::DevMode,
+                SettingAction::ToggleDevMode,
+            );
+            panel
+                .spawn((
+                    DevOptionsContainer,
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(4.0),
+                        padding: UiRect::all(Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        display: Display::None,
+                        ..default()
+                    },
+                    BorderColor::all(Color::srgba(0.28, 0.78, 0.56, 0.45)),
+                    BackgroundColor(Color::srgba(0.04, 0.09, 0.08, 0.75)),
+                ))
+                .with_children(|dev| {
+                    spawn_toggle_row(
+                        dev,
+                        "Full Map Reveal",
+                        ValueLabel::DevFullMap,
+                        SettingAction::ToggleDevFullMap,
+                    );
+                    spawn_toggle_row(
+                        dev,
+                        "Movement Trail",
+                        ValueLabel::DevTrail,
+                        SettingAction::ToggleDevTrail,
+                    );
+                    spawn_toggle_row(
+                        dev,
+                        "Chunk Borders",
+                        ValueLabel::DevChunkBorders,
+                        SettingAction::ToggleDevChunkBorders,
+                    );
+                    spawn_toggle_row(
+                        dev,
+                        "Entity/POI Debug",
+                        ValueLabel::DevEntityDebug,
+                        SettingAction::ToggleDevEntityDebug,
+                    );
+                    spawn_full_button(dev, "Teleport to Waypoint", SettingAction::DevTeleportWaypoint);
+                    spawn_full_button(
+                        dev,
+                        "Teleport to Village/Town",
+                        SettingAction::DevTeleportSettlement,
+                    );
+                    spawn_full_button(dev, "Discover All Biomes", SettingAction::DevDiscoverAllBiomes);
+                    spawn_full_button(dev, "Clear Movement Trail", SettingAction::DevClearTrail);
+                });
+
+            // Keyboard shortcut helper for the Settings Panel screen.
+            spawn_section_header(panel, "KEYBOARD SHORTCUTS");
+            panel
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        padding: UiRect::all(Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(1.0)),
+                        ..default()
+                    },
+                    BorderColor::all(Color::srgba(0.40, 0.52, 0.70, 0.35)),
+                    BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.72)),
+                ))
+                .with_children(|footer| {
+                    crate::ui::spawn_key_helper_grid(
+                        footer,
+                        &[
+                            ("Tab", "Close Settings"),
+                            ("B", "Materials"),
+                            ("M", "World Map"),
+                            ("X", "Scan Site"),
+                            ("V", "1st/3rd View"),
+                            ("G", "Weather"),
+                            ("F", "Fly Mode"),
+                            ("H", "Toggle Keys"),
+                        ],
+                    );
+                });
         });
 }
 
@@ -505,32 +629,42 @@ fn spawn_full_button(parent: &mut ChildSpawnerCommands, label: &str, action: Set
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toggle_settings_panel(
     keys: Res<ButtonInput<KeyCode>>,
     mut state: ResMut<SettingsPanelState>,
+    mut map_state: Option<ResMut<crate::exploration::WorldMapState>>,
+    mut catalog_state: Option<ResMut<crate::ui::MaterialCatalogState>>,
     mut lock_state: ResMut<CursorLockState>,
     mut panel_q: Query<&mut Node, With<SettingsPanelRoot>>,
     mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
-    if !keys.just_pressed(KeyCode::Tab) {
-        return;
+    if keys.just_pressed(KeyCode::Tab) {
+        state.open = !state.open;
+        if state.open {
+            if let Some(map) = map_state.as_mut() {
+                map.open = false;
+            }
+            if let Some(catalog) = catalog_state.as_mut() {
+                catalog.open = false;
+            }
+            lock_state.locked = false;
+            lock_state.just_locked = false;
+            if let Ok(mut cursor) = cursor_q.single_mut() {
+                cursor.grab_mode = CursorGrabMode::None;
+                cursor.visible = true;
+            }
+        }
     }
-    state.open = !state.open;
 
     if let Ok(mut node) = panel_q.single_mut() {
-        node.display = if state.open {
+        let target = if state.open {
             Display::Flex
         } else {
             Display::None
         };
-    }
-
-    if state.open {
-        lock_state.locked = false;
-        lock_state.just_locked = false;
-        if let Ok(mut cursor) = cursor_q.single_mut() {
-            cursor.grab_mode = CursorGrabMode::None;
-            cursor.visible = true;
+        if node.display != target {
+            node.display = target;
         }
     }
 }
@@ -577,6 +711,9 @@ fn on_setting_button_activate(
     mut world: ResMut<VoxelWorld>,
     mut pending_gen: ResMut<PendingGenTasks>,
     mut pending_mesh: ResMut<PendingMeshTasks>,
+    mut exploration: Option<ResMut<crate::exploration::ExplorationState>>,
+    mut atmosphere: Option<ResMut<crate::atmosphere::AtmosphereState>>,
+    mut dev_tools: Option<ResMut<crate::dev_tools::DevToolsState>>,
     mut player_q: Query<(&mut Player, &mut Transform)>,
     action_q: Query<&SettingAction>,
 ) {
@@ -602,7 +739,7 @@ fn on_setting_button_activate(
             gen_config.render_distance = (gen_config.render_distance - 1).max(2);
         }
         SettingAction::RenderDistInc => {
-            gen_config.render_distance = (gen_config.render_distance + 1).min(10);
+            gen_config.render_distance = (gen_config.render_distance + 1).min(12);
         }
         SettingAction::SeaLevelDec => {
             gen_config.sea_level = (gen_config.sea_level - 1).max(0);
@@ -676,6 +813,115 @@ fn on_setting_button_activate(
         SettingAction::ToggleShadows => {
             lighting.shadows_enabled = !lighting.shadows_enabled;
         }
+        SettingAction::ToggleDayNight => {
+            if let Some(atm) = atmosphere.as_mut() {
+                atm.auto_day_night = !atm.auto_day_night;
+            }
+        }
+        SettingAction::CycleWeather => {
+            if let Some(atm) = atmosphere.as_mut() {
+                atm.weather = atm.weather.next();
+            }
+        }
+        SettingAction::ToggleDevMode => {
+            if let Some(dev) = dev_tools.as_mut() {
+                dev.enabled = !dev.enabled;
+                if let Some(exp) = exploration.as_mut() {
+                    exp.map_dirty = true;
+                }
+            }
+        }
+        SettingAction::ToggleDevFullMap => {
+            if let Some(dev) = dev_tools.as_mut() {
+                dev.reveal_full_map = !dev.reveal_full_map;
+                if let Some(exp) = exploration.as_mut() {
+                    exp.map_dirty = true;
+                }
+            }
+        }
+        SettingAction::ToggleDevTrail => {
+            if let Some(dev) = dev_tools.as_mut() {
+                dev.show_movement_trail = !dev.show_movement_trail;
+                if let Some(exp) = exploration.as_mut() {
+                    exp.map_dirty = true;
+                }
+            }
+        }
+        SettingAction::ToggleDevChunkBorders => {
+            if let Some(dev) = dev_tools.as_mut() {
+                dev.show_chunk_borders = !dev.show_chunk_borders;
+            }
+        }
+        SettingAction::ToggleDevEntityDebug => {
+            if let Some(dev) = dev_tools.as_mut() {
+                dev.show_entity_debug = !dev.show_entity_debug;
+            }
+        }
+        SettingAction::DevTeleportWaypoint => {
+            if let Some(exp) = exploration.as_deref()
+                && let Some(wp) = &exp.custom_waypoint
+                && let Ok((mut player, mut tf)) = player_q.single_mut()
+            {
+                crate::dev_tools::teleport_player_safely(
+                    wp.world_xz,
+                    active_gen.0.as_ref(),
+                    gen_config.sea_level,
+                    player_settings.half_extents.y,
+                    &mut player,
+                    &mut tf,
+                );
+            }
+        }
+        SettingAction::DevTeleportSettlement => {
+            if let Ok((mut player, mut tf)) = player_q.single_mut() {
+                let p_xz = Vec2::new(tf.translation.x, tf.translation.z);
+                let px = p_xz.x.floor() as i32;
+                let pz = p_xz.y.floor() as i32;
+                let nearest = active_gen
+                    .0
+                    .landmarks_in_bounds(IVec2::new(px - 800, pz - 800), IVec2::new(px + 800, pz + 800))
+                    .into_iter()
+                    .filter(|lm| {
+                        matches!(
+                            lm.kind,
+                            crate::worldgen::LandmarkKind::Village
+                                | crate::worldgen::LandmarkKind::Town
+                        )
+                    })
+                    .min_by(|a, b| {
+                        let da = Vec2::new(a.position.x as f32, a.position.z as f32)
+                            .distance_squared(p_xz);
+                        let db = Vec2::new(b.position.x as f32, b.position.z as f32)
+                            .distance_squared(p_xz);
+                        da.total_cmp(&db)
+                    });
+                if let Some(lm) = nearest {
+                    crate::dev_tools::teleport_player_safely(
+                        Vec2::new(lm.position.x as f32 + 0.5, lm.position.z as f32 + 12.0),
+                        active_gen.0.as_ref(),
+                        gen_config.sea_level,
+                        player_settings.half_extents.y,
+                        &mut player,
+                        &mut tf,
+                    );
+                }
+            }
+        }
+        SettingAction::DevDiscoverAllBiomes => {
+            if let Some(exp) = exploration.as_mut() {
+                for b in crate::worldgen::Biome::ALL {
+                    exp.discovered_biomes.insert(b);
+                }
+            }
+        }
+        SettingAction::DevClearTrail => {
+            if let Some(dev) = dev_tools.as_mut() {
+                dev.clear_trail();
+                if let Some(exp) = exploration.as_mut() {
+                    exp.map_dirty = true;
+                }
+            }
+        }
         SettingAction::ResetDefaults => {
             *player_settings = PlayerSettings::default();
             *lighting = LightingSettings::default();
@@ -702,17 +948,23 @@ fn on_setting_button_activate(
             player.grounded = false;
         }
 
+        if let Some(exp) = exploration.as_mut() {
+            exp.reset();
+        }
+
         active_gen.0 = Arc::new(new_gen);
     }
 }
 
 fn apply_lighting_settings(
     lighting: Res<LightingSettings>,
+    gen_config: Res<WorldGenConfig>,
     mut clear_color: ResMut<ClearColor>,
     mut ambient: ResMut<GlobalAmbientLight>,
     mut sun_q: Query<(&mut DirectionalLight, &mut Transform), With<SunLight>>,
+    mut fog_q: Query<&mut DistanceFog, With<crate::player::PlayerCamera>>,
 ) {
-    if !lighting.is_changed() {
+    if !lighting.is_changed() && !gen_config.is_changed() {
         return;
     }
 
@@ -722,20 +974,45 @@ fn apply_lighting_settings(
         *tf = lighting.sun_transform();
     }
 
+    let sky = sky_color_for_elevation(lighting.sun_elevation_deg);
     ambient.brightness = lighting.ambient_brightness;
-    clear_color.0 = sky_color_for_elevation(lighting.sun_elevation_deg);
+    clear_color.0 = sky;
+
+    let view_dist = gen_config.render_distance as f32 * 16.0;
+    for mut fog in &mut fog_q {
+        fog.color = sky;
+        fog.falloff = FogFalloff::Linear {
+            start: view_dist * 0.58,
+            end: view_dist * 0.96,
+        };
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_setting_labels(
     state: Res<SettingsPanelState>,
     gen_config: Res<WorldGenConfig>,
     player_settings: Res<PlayerSettings>,
     lighting: Res<LightingSettings>,
+    atmosphere: Option<Res<crate::atmosphere::AtmosphereState>>,
+    dev_tools: Option<Res<crate::dev_tools::DevToolsState>>,
+    mut dev_container_q: Query<&mut Node, With<DevOptionsContainer>>,
     mut labels_q: Query<(&ValueLabel, &mut Text)>,
 ) {
     if !state.open {
         return;
     }
+
+    let dev_ref = dev_tools.as_deref();
+    let dev_on = dev_ref.is_some_and(|d| d.enabled);
+    if let Ok(mut node) = dev_container_q.single_mut() {
+        let target = if dev_on { Display::Flex } else { Display::None };
+        if node.display != target {
+            node.display = target;
+        }
+    }
+
+    let on_off = |v: bool| if v { "ON" } else { "OFF" }.to_string();
 
     for (label, mut text) in &mut labels_q {
         **text = match label {
@@ -759,8 +1036,44 @@ fn sync_setting_labels(
                     "OFF".to_string()
                 }
             }
+            ValueLabel::DayNight => {
+                if atmosphere.as_deref().is_some_and(|a| a.auto_day_night) {
+                    "AUTO".to_string()
+                } else {
+                    "MANUAL".to_string()
+                }
+            }
+            ValueLabel::Weather => atmosphere
+                .as_deref()
+                .map(|a| a.weather.label().to_string())
+                .unwrap_or_else(|| "Clear".to_string()),
+            ValueLabel::DevMode => on_off(dev_on),
+            ValueLabel::DevFullMap => on_off(dev_ref.is_some_and(|d| d.reveal_full_map)),
+            ValueLabel::DevTrail => on_off(dev_ref.is_some_and(|d| d.show_movement_trail)),
+            ValueLabel::DevChunkBorders => on_off(dev_ref.is_some_and(|d| d.show_chunk_borders)),
+            ValueLabel::DevEntityDebug => on_off(dev_ref.is_some_and(|d| d.show_entity_debug)),
         };
     }
+}
+
+fn scroll_settings_panel(
+    state: Res<SettingsPanelState>,
+    scroll: Res<AccumulatedMouseScroll>,
+    mut panel_q: Query<(&mut ScrollPosition, &ComputedNode), With<SettingsPanelRoot>>,
+) {
+    if !state.open || scroll.delta.y.abs() < 0.001 {
+        return;
+    }
+    let Ok((mut scroll_pos, computed)) = panel_q.single_mut() else {
+        return;
+    };
+    let inv_scale = computed.inverse_scale_factor();
+    let max_scroll = ((computed.content_size().y - computed.size().y) * inv_scale).max(0.0);
+    let dy = match scroll.unit {
+        MouseScrollUnit::Line => -scroll.delta.y * 34.0,
+        MouseScrollUnit::Pixel => -scroll.delta.y,
+    };
+    scroll_pos.y = (scroll_pos.y + dy).clamp(0.0, max_scroll);
 }
 
 /// Plugin providing the toggleable live in-game settings panel.
@@ -776,6 +1089,7 @@ impl Plugin for SettingsPanelPlugin {
                 Update,
                 (
                     toggle_settings_panel,
+                    scroll_settings_panel,
                     update_button_visuals,
                     apply_lighting_settings,
                     sync_setting_labels,

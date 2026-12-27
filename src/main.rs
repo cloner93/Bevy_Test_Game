@@ -1,15 +1,21 @@
 //! Entrypoint wiring together all voxel game plugins and scene lighting.
 
+use bevy::camera::visibility::RenderLayers;
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
+use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
+use bevy_voxel_game::atmosphere::AtmospherePlugin;
 use bevy_voxel_game::blocks::BlocksPlugin;
+use bevy_voxel_game::dev_tools::DevToolsPlugin;
+use bevy_voxel_game::exploration::ExplorationPlugin;
 use bevy_voxel_game::interaction::InteractionPlugin;
 use bevy_voxel_game::meshing::MeshingPlugin;
 use bevy_voxel_game::player::PlayerPlugin;
 use bevy_voxel_game::settings_panel::{LightingSettings, SettingsPanelPlugin, SunLight};
 use bevy_voxel_game::ui::UiPlugin;
+use bevy_voxel_game::wildlife::WildlifePlugin;
 use bevy_voxel_game::world::WorldPlugin;
 use bevy_voxel_game::worldgen::WorldGenPlugin;
 
@@ -23,14 +29,27 @@ fn setup_environment(
         cursor.visible = true;
     }
 
-    // Angled directional sunlight for clear voxel face contrast.
+    // Angled directional sunlight with crisp near-cascade shadows and tuned bias (no peter-panning).
+    // Includes layer 1 so the player's head still casts a complete shadow in 1st-person view.
+    let cascade_config = CascadeShadowConfigBuilder {
+        num_cascades: 4,
+        first_cascade_far_bound: 14.0,
+        maximum_distance: 110.0,
+        ..default()
+    }
+    .build();
+
     commands.spawn((
         SunLight,
         DirectionalLight {
             illuminance: lighting.sun_illuminance,
             shadow_maps_enabled: lighting.shadows_enabled,
+            shadow_depth_bias: 0.015,
+            shadow_normal_bias: 0.45,
             ..default()
         },
+        cascade_config,
+        RenderLayers::from_layers(&[0, 1]),
         lighting.sun_transform(),
     ));
 }
@@ -46,6 +65,7 @@ fn main() {
             ..default()
         }))
         .add_plugins(FrameTimeDiagnosticsPlugin::default())
+        .insert_resource(DirectionalLightShadowMap { size: 2048 })
         .insert_resource(ClearColor(Color::srgb(0.56, 0.78, 0.96)))
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.90, 0.94, 1.0),
@@ -59,6 +79,10 @@ fn main() {
             MeshingPlugin,
             PlayerPlugin,
             InteractionPlugin,
+            ExplorationPlugin,
+            AtmospherePlugin,
+            WildlifePlugin,
+            DevToolsPlugin,
             SettingsPanelPlugin,
             UiPlugin,
         ))

@@ -13,7 +13,8 @@ use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task};
 use futures_lite::future::{block_on, poll_once};
 
-use crate::blocks::{BlockId, BlockRegistry};
+use crate::blocks::textures::{BlockTextureAtlas, TILE_GENERIC};
+use crate::blocks::{BlockId, BlockRegistry, BlockShape};
 use crate::world::{
     CHUNK_SIZE, CHUNK_SIZE_I32, ChunkData, VoxelWorld, chunk_to_world_origin, world_to_chunk_pos,
 };
@@ -146,8 +147,6 @@ const FACES: [FaceDef; 6] = [
     },
 ];
 
-const FACE_UVS: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
-
 /// Builds a culled, vertex-AO shaded Bevy [`Mesh`] for `chunk_pos`.
 ///
 /// Returns `None` if the chunk is empty or has no exposed faces.
@@ -177,6 +176,46 @@ pub fn build_chunk_mesh(
                 let def = registry.get(block);
                 let pos = IVec3::new(x as i32, y as i32, z as i32);
 
+                match def.shape {
+                    BlockShape::CrossPlant => {
+                        emit_cross_plant(
+                            pos,
+                            def.top_tile,
+                            &mut positions,
+                            &mut normals,
+                            &mut uvs,
+                            &mut colors,
+                            &mut indices,
+                        );
+                        continue;
+                    }
+                    BlockShape::FlatLayer => {
+                        emit_flat_layer(
+                            pos,
+                            def.top_tile,
+                            &mut positions,
+                            &mut normals,
+                            &mut uvs,
+                            &mut colors,
+                            &mut indices,
+                        );
+                        continue;
+                    }
+                    BlockShape::Lantern => {
+                        emit_lantern(
+                            pos,
+                            def.top_tile,
+                            &mut positions,
+                            &mut normals,
+                            &mut uvs,
+                            &mut colors,
+                            &mut indices,
+                        );
+                        continue;
+                    }
+                    BlockShape::Cube => {}
+                }
+
                 for face in &FACES {
                     let n_pos = pos + face.normal;
                     let neighbor = neighborhood.get_local(n_pos.x, n_pos.y, n_pos.z);
@@ -186,7 +225,19 @@ pub fn build_chunk_mesh(
                     }
 
                     let base_vertex = positions.len() as u32;
-                    let base_color = def.color_for_normal(face.normal);
+                    let tile_idx = def.tile_for_normal(face.normal);
+                    let (uv_min, uv_max) = BlockTextureAtlas::tile_uv_rect(tile_idx);
+                    let tile_uvs = [
+                        [uv_min[0], uv_max[1]],
+                        [uv_max[0], uv_max[1]],
+                        [uv_max[0], uv_min[1]],
+                        [uv_min[0], uv_min[1]],
+                    ];
+                    let base_color = if tile_idx == TILE_GENERIC {
+                        def.color_for_normal(face.normal)
+                    } else {
+                        [1.0, 1.0, 1.0, def.color_for_normal(face.normal)[3]]
+                    };
                     let normal_f = [
                         face.normal.x as f32,
                         face.normal.y as f32,
@@ -218,7 +269,7 @@ pub fn build_chunk_mesh(
                             (pos.z + corner[2]) as f32,
                         ]);
                         normals.push(normal_f);
-                        uvs.push(FACE_UVS[i]);
+                        uvs.push(tile_uvs[i]);
                         colors.push([
                             base_color[0] * shade,
                             base_color[1] * shade,
@@ -283,10 +334,133 @@ fn should_emit_face(
         // Hide interior faces between identical blocks (e.g., water-water, leaves-leaves).
         return false;
     }
-    if !block_transparent && registry.is_transparent(neighbor) {
+    if !block_transparent && (registry.is_transparent(neighbor) || registry.get(neighbor).shape != BlockShape::Cube) {
         return true;
     }
     false
+}
+
+/// Emits 2 intersecting double-sided diagonal planes (`X`-shape) for flowers, grass, kelp & coral.
+#[allow(clippy::too_many_arguments)]
+fn emit_cross_plant(
+    pos: IVec3,
+    tile_idx: u16,
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    colors: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+) {
+    let (uv_min, uv_max) = BlockTextureAtlas::tile_uv_rect(tile_idx);
+    let tile_uvs = [
+        [uv_min[0], uv_max[1]],
+        [uv_max[0], uv_max[1]],
+        [uv_max[0], uv_min[1]],
+        [uv_min[0], uv_min[1]],
+    ];
+    let p = pos.as_vec3();
+    let inset = 0.14;
+    let a = [p.x + inset, p.y, p.z + inset];
+    let b = [p.x + 1.0 - inset, p.y, p.z + 1.0 - inset];
+    let c = [p.x + 1.0 - inset, p.y + 0.94, p.z + 1.0 - inset];
+    let d = [p.x + inset, p.y + 0.94, p.z + inset];
+
+    let e = [p.x + 1.0 - inset, p.y, p.z + inset];
+    let f = [p.x + inset, p.y, p.z + 1.0 - inset];
+    let g = [p.x + inset, p.y + 0.94, p.z + 1.0 - inset];
+    let h = [p.x + 1.0 - inset, p.y + 0.94, p.z + inset];
+
+    let quads = [
+        ([a, b, c, d], [0.0, 1.0, 0.0], 0.96_f32),
+        ([b, a, d, c], [0.0, 1.0, 0.0], 0.92_f32),
+        ([e, f, g, h], [0.0, 1.0, 0.0], 0.94_f32),
+        ([f, e, h, g], [0.0, 1.0, 0.0], 0.90_f32),
+    ];
+
+    for (verts, n, shade) in quads {
+        let base = positions.len() as u32;
+        for i in 0..4 {
+            positions.push(verts[i]);
+            normals.push(n);
+            uvs.push(tile_uvs[i]);
+            colors.push([shade, shade, shade, 1.0]);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+}
+
+/// Emits a thin double-sided horizontal layer near the bottom of the cell (lily pads, mine rails).
+#[allow(clippy::too_many_arguments)]
+fn emit_flat_layer(
+    pos: IVec3,
+    tile_idx: u16,
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    colors: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+) {
+    let (uv_min, uv_max) = BlockTextureAtlas::tile_uv_rect(tile_idx);
+    let tile_uvs = [
+        [uv_min[0], uv_max[1]],
+        [uv_max[0], uv_max[1]],
+        [uv_max[0], uv_min[1]],
+        [uv_min[0], uv_min[1]],
+    ];
+    let p = pos.as_vec3();
+    let y = p.y + 0.05;
+    let v0 = [p.x, y, p.z + 1.0];
+    let v1 = [p.x + 1.0, y, p.z + 1.0];
+    let v2 = [p.x + 1.0, y, p.z];
+    let v3 = [p.x, y, p.z];
+
+    let base = positions.len() as u32;
+    for (i, v) in [v0, v1, v2, v3].into_iter().enumerate() {
+        positions.push(v);
+        normals.push([0.0, 1.0, 0.0]);
+        uvs.push(tile_uvs[i]);
+        colors.push([0.98, 0.98, 0.98, 1.0]);
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+/// Emits a sculpted compact lantern box (`0.44 x 0.56 x 0.44`) centered in the voxel cell.
+#[allow(clippy::too_many_arguments)]
+fn emit_lantern(
+    pos: IVec3,
+    tile_idx: u16,
+    positions: &mut Vec<[f32; 3]>,
+    normals: &mut Vec<[f32; 3]>,
+    uvs: &mut Vec<[f32; 2]>,
+    colors: &mut Vec<[f32; 4]>,
+    indices: &mut Vec<u32>,
+) {
+    let (uv_min, uv_max) = BlockTextureAtlas::tile_uv_rect(tile_idx);
+    let tile_uvs = [
+        [uv_min[0], uv_max[1]],
+        [uv_max[0], uv_max[1]],
+        [uv_max[0], uv_min[1]],
+        [uv_min[0], uv_min[1]],
+    ];
+    let p = pos.as_vec3();
+    let min = Vec3::new(p.x + 0.28, p.y + 0.02, p.z + 0.28);
+    let max = Vec3::new(p.x + 0.72, p.y + 0.60, p.z + 0.72);
+
+    for face in &FACES {
+        let base = positions.len() as u32;
+        let nf = [face.normal.x as f32, face.normal.y as f32, face.normal.z as f32];
+        for (i, c) in face.corners.iter().enumerate() {
+            positions.push([
+                if c[0] == 0 { min.x } else { max.x },
+                if c[1] == 0 { min.y } else { max.y },
+                if c[2] == 0 { min.z } else { max.z },
+            ]);
+            normals.push(nf);
+            uvs.push(tile_uvs[i]);
+            colors.push([1.05, 1.05, 1.0, 1.0]);
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
 }
 
 /// Minecraft-style 4-level ambient occlusion (`0` darkest corner .. `3` open).
@@ -356,11 +530,17 @@ impl PendingMeshTasks {
     }
 }
 
-fn setup_voxel_material(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
+fn setup_voxel_material(
+    mut commands: Commands,
+    atlas: Res<BlockTextureAtlas>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
     let handle = materials.add(StandardMaterial {
         base_color: Color::WHITE,
-        perceptual_roughness: 0.92,
-        reflectance: 0.08,
+        base_color_texture: Some(atlas.atlas_handle.clone()),
+        alpha_mode: AlphaMode::Mask(0.5),
+        perceptual_roughness: 0.88,
+        reflectance: 0.14,
         ..default()
     });
     commands.insert_resource(VoxelMaterial(handle));
@@ -521,5 +701,19 @@ mod tests {
         // 12 total faces minus 2 culled shared faces = 10 faces.
         assert_eq!(mesh.count_vertices(), 40);
         assert_eq!(mesh.indices().expect("indexed mesh").len(), 60);
+    }
+
+    #[test]
+    fn cross_plant_emits_x_shaped_quads_not_cube() {
+        let registry = BlockRegistry::default();
+        let mut data = ChunkData::new_empty();
+        data.set(4, 4, 4, BlockId::RED_FLOWER);
+        let neighborhood = ChunkNeighborhood::single(IVec3::ZERO, Arc::new(data));
+
+        let mesh = build_chunk_mesh(IVec3::ZERO, &neighborhood, &registry)
+            .expect("cross-plant flower must emit an X-shaped mesh");
+        // 4 double-sided diagonal quads = 16 vertices, 24 indices (not a 24-vertex cube).
+        assert_eq!(mesh.count_vertices(), 16);
+        assert_eq!(mesh.indices().expect("indexed mesh").len(), 24);
     }
 }

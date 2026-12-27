@@ -1,0 +1,11 @@
+# Ruststudio solution. Projects are Cargo packages; the workspace Cargo.toml beside this file is generated from this list.
+[[project]]
+kind = "application"
+name = "bevy_voxel_game"
+path = "."
+
+[solution]
+configuration = "debug"
+name = "Bevy_Test_Game"
+startup = "bevy_voxel_game"
+version = 1

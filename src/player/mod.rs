@@ -1,10 +1,13 @@
-//! First-person player controller, cursor locking, and AABB voxel collision.
+//! First-person / third-person player controller, articulated avatar, swimming, and AABB collision.
+
+pub mod avatar;
 
 use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
-use crate::blocks::BlockRegistry;
+use crate::blocks::{BlockId, BlockRegistry};
 use crate::world::{VoxelWorld, world_to_chunk_pos};
 use crate::worldgen::{DefaultTerrainGenerator, WorldGenConfig};
 
@@ -52,10 +55,14 @@ impl Default for PlayerSettings {
 pub struct Player {
     pub velocity: Vec3,
     pub grounded: bool,
+    pub in_water: bool,
     pub fly_mode: bool,
+    pub third_person: bool,
     pub yaw: f32,
     pub pitch: f32,
     pub selected_slot: usize,
+    pub walk_cycle: f32,
+    pub swing_timer: f32,
 }
 
 impl Default for Player {
@@ -63,10 +70,14 @@ impl Default for Player {
         Self {
             velocity: Vec3::ZERO,
             grounded: false,
+            in_water: false,
             fly_mode: false,
+            third_person: false,
             yaw: 0.0,
             pitch: -0.25,
             selected_slot: 0,
+            walk_cycle: 0.0,
+            swing_timer: 0.0,
         }
     }
 }
@@ -96,24 +107,25 @@ pub fn block_overlaps_aabb(block_pos: IVec3, aabb_min: Vec3, aabb_max: Vec3) -> 
 
 fn spawn_player(
     mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     settings: Res<PlayerSettings>,
     gen_config: Res<WorldGenConfig>,
 ) {
-    // Compute the starting terrain surface so the player spawns safely above ground.
+    // Find a dry, non-ocean spawn point above sea level.
     let generator = DefaultTerrainGenerator::from_config(&gen_config);
-    let spawn_x = 8;
-    let spawn_z = 8;
-    let surface_y = generator.surface_height(spawn_x, spawn_z).max(gen_config.sea_level);
-    let spawn_y = surface_y as f32 + 1.0 + settings.half_extents.y + 1.5;
+    let spawn_col = generator.find_safe_spawn();
+    let spawn_y = spawn_col.y as f32 + settings.half_extents.y + 1.5;
+    let view_dist = gen_config.render_distance as f32 * 16.0;
 
     let player = Player::default();
     let yaw_quat = Quat::from_rotation_y(player.yaw);
     let pitch_quat = Quat::from_rotation_x(player.pitch);
 
-    commands
+    let player_entity = commands
         .spawn((
             player,
-            Transform::from_xyz(spawn_x as f32 + 0.5, spawn_y, spawn_z as f32 + 0.5)
+            Transform::from_xyz(spawn_col.x as f32 + 0.5, spawn_y, spawn_col.z as f32 + 0.5)
                 .with_rotation(yaw_quat),
             Visibility::default(),
         ))
@@ -121,15 +133,29 @@ fn spawn_player(
             parent.spawn((
                 PlayerCamera,
                 Camera3d::default(),
+                DistanceFog {
+                    color: Color::srgb(0.56, 0.78, 0.96),
+                    directional_light_color: Color::srgba(1.0, 0.95, 0.85, 0.35),
+                    directional_light_exponent: 24.0,
+                    falloff: FogFalloff::Linear {
+                        start: view_dist * 0.58,
+                        end: view_dist * 0.96,
+                    },
+                },
                 Transform::from_xyz(0.0, settings.eye_offset_y, 0.0).with_rotation(pitch_quat),
             ));
-        });
+        })
+        .id();
+
+    avatar::spawn_player_avatar(&mut commands, &mut meshes, &mut materials, player_entity);
 }
 
 fn manage_cursor_lock(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     panel_state: Option<Res<crate::settings_panel::SettingsPanelState>>,
+    map_state: Option<Res<crate::exploration::WorldMapState>>,
+    catalog_state: Option<Res<crate::ui::MaterialCatalogState>>,
     mut lock_state: ResMut<CursorLockState>,
     mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
@@ -139,12 +165,19 @@ fn manage_cursor_lock(
     };
 
     let panel_open = panel_state.is_some_and(|s| s.open);
+    let map_open = map_state.is_some_and(|s| s.open);
+    let catalog_open = catalog_state.is_some_and(|c| c.open);
 
     if keys.just_pressed(KeyCode::Escape) && lock_state.locked {
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
         lock_state.locked = false;
-    } else if mouse.just_pressed(MouseButton::Left) && !lock_state.locked && !panel_open {
+    } else if mouse.just_pressed(MouseButton::Left)
+        && !lock_state.locked
+        && !panel_open
+        && !map_open
+        && !catalog_open
+    {
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
         lock_state.locked = true;
@@ -178,14 +211,20 @@ fn player_look(
     cam_tf.rotation = Quat::from_rotation_x(player.pitch);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn player_movement_and_collision(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     settings: Res<PlayerSettings>,
     world: Res<VoxelWorld>,
     registry: Res<BlockRegistry>,
+    map_state: Option<Res<crate::exploration::WorldMapState>>,
+    catalog_state: Option<Res<crate::ui::MaterialCatalogState>>,
     mut player_q: Query<(&mut Player, &mut Transform)>,
 ) {
+    if map_state.is_some_and(|m| m.open) || catalog_state.is_some_and(|c| c.open) {
+        return;
+    }
     let Ok((mut player, mut tf)) = player_q.single_mut() else {
         return;
     };
@@ -241,21 +280,34 @@ fn player_movement_and_collision(
         return;
     }
 
+    // Check if the player is swimming in water for natural buoyancy.
+    let body_block = world.get_block(tf.translation.floor().as_ivec3());
+    let feet_block = world.get_block(feet_world);
+    player.in_water = body_block == BlockId::WATER || feet_block == BlockId::WATER;
+
     let sprint = if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
         settings.sprint_multiplier
     } else {
         1.0
     };
-    let target_speed = settings.walk_speed * sprint;
+    let water_drag = if player.in_water { 0.62 } else { 1.0 };
+    let target_speed = settings.walk_speed * sprint * water_drag;
     player.velocity.x = wish.x * target_speed;
     player.velocity.z = wish.z * target_speed;
 
-    if keys.pressed(KeyCode::Space) && player.grounded {
-        player.velocity.y = settings.jump_speed;
-        player.grounded = false;
+    if player.in_water {
+        if keys.pressed(KeyCode::Space) {
+            player.velocity.y = 4.6;
+        } else {
+            player.velocity.y = (player.velocity.y - settings.gravity * 0.22 * dt).max(-3.2);
+        }
+    } else {
+        if keys.pressed(KeyCode::Space) && player.grounded {
+            player.velocity.y = settings.jump_speed;
+            player.grounded = false;
+        }
+        player.velocity.y = (player.velocity.y - settings.gravity * dt).max(-45.0);
     }
-
-    player.velocity.y = (player.velocity.y - settings.gravity * dt).max(-45.0);
 
     // Axis-separated AABB resolution: X -> Y -> Z.
     let he = settings.half_extents;
@@ -365,7 +417,13 @@ impl Plugin for PlayerPlugin {
             .add_systems(Startup, spawn_player)
             .add_systems(
                 Update,
-                (manage_cursor_lock, player_look, player_movement_and_collision).chain(),
+                (
+                    manage_cursor_lock,
+                    player_look,
+                    player_movement_and_collision,
+                    avatar::update_player_avatar_and_camera,
+                )
+                    .chain(),
             );
     }
 }

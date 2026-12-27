@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 
-use crate::blocks::{BlockId, BlockRegistry, HOTBAR_BLOCKS};
+use crate::blocks::{BlockId, BlockRegistry, PlayerHotbar};
 use crate::player::{CursorLockState, Player, PlayerCamera, PlayerSettings, block_overlaps_aabb, player_aabb};
 use crate::world::VoxelWorld;
 
@@ -149,15 +149,27 @@ fn update_targeted_block(
     world: Res<VoxelWorld>,
     registry: Res<BlockRegistry>,
     mut targeted: ResMut<TargetedBlock>,
+    player_q: Query<&Player>,
     camera_q: Query<&GlobalTransform, With<PlayerCamera>>,
 ) {
     let Ok(cam_tf) = camera_q.single() else {
         targeted.0 = None;
         return;
     };
+    let extra_reach = if player_q.single().is_ok_and(|p| p.third_person) {
+        4.2
+    } else {
+        0.0
+    };
     let origin = cam_tf.translation();
     let direction = *cam_tf.forward();
-    targeted.0 = raycast_voxel(&world, &registry, origin, direction, MAX_REACH_DISTANCE);
+    targeted.0 = raycast_voxel(
+        &world,
+        &registry,
+        origin,
+        direction,
+        MAX_REACH_DISTANCE + extra_reach,
+    );
 }
 
 fn draw_target_highlight(targeted: Res<TargetedBlock>, mut gizmos: Gizmos) {
@@ -183,6 +195,8 @@ fn handle_hotbar_selection(keys: Res<ButtonInput<KeyCode>>, mut player_q: Query<
         (KeyCode::Digit5, 4),
         (KeyCode::Digit6, 5),
         (KeyCode::Digit7, 6),
+        (KeyCode::Digit8, 7),
+        (KeyCode::Digit9, 8),
     ];
     for (key, slot) in bindings {
         if keys.just_pressed(key) {
@@ -191,14 +205,16 @@ fn handle_hotbar_selection(keys: Res<ButtonInput<KeyCode>>, mut player_q: Query<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_block_editing(
     mouse: Res<ButtonInput<MouseButton>>,
     lock_state: Res<CursorLockState>,
     targeted: Res<TargetedBlock>,
     registry: Res<BlockRegistry>,
+    hotbar: Res<PlayerHotbar>,
     settings: Res<PlayerSettings>,
     mut world: ResMut<VoxelWorld>,
-    player_q: Query<(&Player, &Transform)>,
+    mut player_q: Query<(&mut Player, &Transform)>,
 ) {
     if !lock_state.locked || lock_state.just_locked {
         return;
@@ -206,7 +222,7 @@ fn handle_block_editing(
     let Some(hit) = targeted.0 else {
         return;
     };
-    let Ok((player, player_tf)) = player_q.single() else {
+    let Ok((mut player, player_tf)) = player_q.single_mut() else {
         return;
     };
 
@@ -214,10 +230,11 @@ fn handle_block_editing(
         let block = world.get_block(hit.block_pos);
         if registry.get(block).is_breakable {
             world.set_block(hit.block_pos, BlockId::AIR);
+            player.swing_timer = 0.28;
         }
     } else if mouse.just_pressed(MouseButton::Right) && hit.face_normal != IVec3::ZERO {
         let target_pos = hit.adjacent_pos;
-        let place_block = HOTBAR_BLOCKS[player.selected_slot.min(HOTBAR_BLOCKS.len() - 1)];
+        let place_block = hotbar.get(player.selected_slot);
 
         // Prevent placing a solid block directly inside the player's own bounding box.
         if registry.is_solid(place_block) && !player.fly_mode {
@@ -228,6 +245,7 @@ fn handle_block_editing(
         }
 
         world.set_block(target_pos, place_block);
+        player.swing_timer = 0.28;
     }
 }
 
