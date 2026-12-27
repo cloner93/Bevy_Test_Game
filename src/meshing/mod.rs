@@ -349,6 +349,13 @@ pub struct PendingMeshTasks {
     tasks: HashMap<IVec3, Task<Option<Mesh>>>,
 }
 
+impl PendingMeshTasks {
+    /// Cancels and drops all in-flight mesh build tasks.
+    pub fn clear(&mut self) {
+        self.tasks.clear();
+    }
+}
+
 fn setup_voxel_material(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>) {
     let handle = materials.add(StandardMaterial {
         base_color: Color::WHITE,

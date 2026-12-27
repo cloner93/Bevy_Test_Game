@@ -31,14 +31,16 @@ This roadmap tracks completed foundation milestones and recommended next steps.
 - [ ] Greedy meshing for large render distances (`12+` chunks)
 - [ ] 3D cave carving, ore veins, and multi-biome terrain
 - [ ] Cross-chunk tree/structure placement using pending decoration queues
-- [ ] Day/night sun cycle and distance fog matching sky horizon
+- [x] Live in-game sun angle & sky color blending (via Settings Panel)
+- [ ] Automated day/night sun cycle and distance fog matching sky horizon
 
 ## Phase 5 — Gameplay & Persistence
 - [ ] World save/load (`storage` plugin with RLE + compression)
 - [ ] Inventory, crafting recipes, and block drop entities
 - [ ] Sound effects (footsteps, breaking, placing, ambient wind)
 - [ ] Voxel flood-fill lighting (sunlight + torchlight channels)
-- [ ] Pause menu, world seed selector, and render-distance slider
+- [x] Live world seed selector, terrain scale/frequency, and render-distance controls (via `Tab` Settings Panel)
+- [ ] Pause menu & persistent settings file
 
 ## Phase 6 — Advanced Systems
 - [ ] Workspace split (`voxel_core`, `voxel_client`, `voxel_server`)

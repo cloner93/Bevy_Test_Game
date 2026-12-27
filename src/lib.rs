@@ -8,6 +8,7 @@ pub mod blocks;
 pub mod interaction;
 pub mod meshing;
 pub mod player;
+pub mod settings_panel;
 pub mod ui;
 pub mod world;
 pub mod worldgen;

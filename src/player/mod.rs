@@ -100,7 +100,7 @@ fn spawn_player(
     gen_config: Res<WorldGenConfig>,
 ) {
     // Compute the starting terrain surface so the player spawns safely above ground.
-    let generator = DefaultTerrainGenerator::new(gen_config.seed, gen_config.sea_level);
+    let generator = DefaultTerrainGenerator::from_config(&gen_config);
     let spawn_x = 8;
     let spawn_z = 8;
     let surface_y = generator.surface_height(spawn_x, spawn_z).max(gen_config.sea_level);
@@ -129,6 +129,7 @@ fn spawn_player(
 fn manage_cursor_lock(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    panel_state: Option<Res<crate::settings_panel::SettingsPanelState>>,
     mut lock_state: ResMut<CursorLockState>,
     mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
@@ -137,11 +138,13 @@ fn manage_cursor_lock(
         return;
     };
 
+    let panel_open = panel_state.is_some_and(|s| s.open);
+
     if keys.just_pressed(KeyCode::Escape) && lock_state.locked {
         cursor.grab_mode = CursorGrabMode::None;
         cursor.visible = true;
         lock_state.locked = false;
-    } else if mouse.just_pressed(MouseButton::Left) && !lock_state.locked {
+    } else if mouse.just_pressed(MouseButton::Left) && !lock_state.locked && !panel_open {
         cursor.grab_mode = CursorGrabMode::Locked;
         cursor.visible = false;
         lock_state.locked = true;

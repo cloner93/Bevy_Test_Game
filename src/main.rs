@@ -8,12 +8,14 @@ use bevy_voxel_game::blocks::BlocksPlugin;
 use bevy_voxel_game::interaction::InteractionPlugin;
 use bevy_voxel_game::meshing::MeshingPlugin;
 use bevy_voxel_game::player::PlayerPlugin;
+use bevy_voxel_game::settings_panel::{LightingSettings, SettingsPanelPlugin, SunLight};
 use bevy_voxel_game::ui::UiPlugin;
 use bevy_voxel_game::world::WorldPlugin;
 use bevy_voxel_game::worldgen::WorldGenPlugin;
 
 fn setup_environment(
     mut commands: Commands,
+    lighting: Res<LightingSettings>,
     mut cursor_q: Query<&mut CursorOptions, With<PrimaryWindow>>,
 ) {
     if let Ok(mut cursor) = cursor_q.single_mut() {
@@ -23,12 +25,13 @@ fn setup_environment(
 
     // Angled directional sunlight for clear voxel face contrast.
     commands.spawn((
+        SunLight,
         DirectionalLight {
-            illuminance: 12_000.0,
-            shadow_maps_enabled: true,
+            illuminance: lighting.sun_illuminance,
+            shadow_maps_enabled: lighting.shadows_enabled,
             ..default()
         },
-        Transform::from_xyz(60.0, 90.0, 45.0).looking_at(Vec3::ZERO, Vec3::Y),
+        lighting.sun_transform(),
     ));
 }
 
@@ -56,6 +59,7 @@ fn main() {
             MeshingPlugin,
             PlayerPlugin,
             InteractionPlugin,
+            SettingsPanelPlugin,
             UiPlugin,
         ))
         .add_systems(Startup, setup_environment)

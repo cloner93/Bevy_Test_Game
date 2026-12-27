@@ -203,6 +203,13 @@ impl VoxelWorld {
     pub fn remove_chunk_entity(&mut self, chunk_pos: IVec3) -> Option<Entity> {
         self.chunk_entities.remove(&chunk_pos)
     }
+
+    /// Clears all loaded chunks, dirty flags, and returns all spawned chunk entities to despawn.
+    pub fn clear_all_chunks(&mut self) -> Vec<Entity> {
+        self.chunks.clear();
+        self.dirty_chunks.clear();
+        self.chunk_entities.drain().map(|(_, e)| e).collect()
+    }
 }
 
 #[inline]
@@ -255,5 +262,24 @@ mod tests {
         assert!(dirty.contains(&neg_x));
         assert!(dirty.contains(&pos_y));
         assert_eq!(dirty.len(), 3);
+    }
+
+    #[test]
+    fn clear_all_chunks_resets_world_and_returns_entities() {
+        let mut world = VoxelWorld::default();
+        world.insert_chunk(IVec3::ZERO, ChunkData::new_empty());
+        world.insert_chunk(IVec3::X, ChunkData::new_empty());
+        let e1 = Entity::from_bits(10);
+        let e2 = Entity::from_bits(20);
+        world.set_chunk_entity(IVec3::ZERO, e1);
+        world.set_chunk_entity(IVec3::X, e2);
+
+        let mut removed = world.clear_all_chunks();
+        removed.sort_by_key(|e| e.to_bits());
+
+        assert_eq!(removed, vec![e1, e2]);
+        assert_eq!(world.loaded_chunk_count(), 0);
+        assert_eq!(world.dirty_chunk_count(), 0);
+        assert!(world.get_chunk_entity(IVec3::ZERO).is_none());
     }
 }

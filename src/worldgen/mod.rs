@@ -26,6 +26,10 @@ pub struct WorldGenConfig {
     pub max_chunk_y: i32,
     /// World Y height filled with water above the terrain surface.
     pub sea_level: i32,
+    /// Amplitude multiplier for base FBM terrain elevation.
+    pub terrain_height_scale: f32,
+    /// Base horizontal frequency for FBM terrain noise.
+    pub noise_frequency: f32,
     /// Maximum number of concurrent background chunk generation tasks.
     pub max_concurrent_tasks: usize,
 }
@@ -38,6 +42,8 @@ impl Default for WorldGenConfig {
             min_chunk_y: -1,
             max_chunk_y: 3,
             sea_level: 12,
+            terrain_height_scale: 22.0,
+            noise_frequency: 0.011,
             max_concurrent_tasks: 16,
         }
     }
@@ -59,16 +65,30 @@ pub struct DefaultTerrainGenerator {
     detail_perlin: Perlin,
     seed: u32,
     sea_level: i32,
+    height_scale: f64,
+    frequency: f64,
 }
 
 impl DefaultTerrainGenerator {
-    pub fn new(seed: u32, sea_level: i32) -> Self {
+    pub fn new(seed: u32, sea_level: i32, height_scale: f32, frequency: f32) -> Self {
         Self {
             perlin: Perlin::new(seed),
             detail_perlin: Perlin::new(seed.wrapping_add(1337)),
             seed,
             sea_level,
+            height_scale: height_scale as f64,
+            frequency: frequency as f64,
         }
+    }
+
+    /// Constructs a generator directly from [`WorldGenConfig`].
+    pub fn from_config(config: &WorldGenConfig) -> Self {
+        Self::new(
+            config.seed,
+            config.sea_level,
+            config.terrain_height_scale,
+            config.noise_frequency,
+        )
     }
 
     /// Computes the deterministic terrain surface height at world `(wx, wz)`.
@@ -79,7 +99,7 @@ impl DefaultTerrainGenerator {
         // Multi-octave fractional Brownian motion for rolling hills & valleys.
         let mut elevation = 0.0;
         let mut amplitude = 1.0;
-        let mut frequency = 0.011;
+        let mut frequency = self.frequency;
         let mut norm = 0.0;
 
         for _ in 0..4 {
@@ -91,7 +111,7 @@ impl DefaultTerrainGenerator {
         elevation /= norm;
 
         let ridge = self.detail_perlin.get([fx * 0.035, fz * 0.035]) * 4.0;
-        let height = self.sea_level as f64 + 6.0 + elevation * 22.0 + ridge;
+        let height = self.sea_level as f64 + 6.0 + elevation * self.height_scale + ridge;
         height.round() as i32
     }
 
@@ -251,6 +271,13 @@ pub struct PendingGenTasks {
     tasks: HashMap<IVec3, Task<ChunkData>>,
 }
 
+impl PendingGenTasks {
+    /// Cancels and drops all in-flight terrain generation tasks.
+    pub fn clear(&mut self) {
+        self.tasks.clear();
+    }
+}
+
 /// Schedules nearby missing chunks on [`AsyncComputeTaskPool`] and unloads far ones.
 fn stream_chunks_around_player(
     mut commands: Commands,
@@ -344,14 +371,46 @@ pub struct WorldGenPlugin;
 impl Plugin for WorldGenPlugin {
     fn build(&self, app: &mut App) {
         let config = WorldGenConfig::default();
-        let generator = ActiveGenerator(Arc::new(DefaultTerrainGenerator::new(
-            config.seed,
-            config.sea_level,
-        )));
+        let generator = ActiveGenerator(Arc::new(DefaultTerrainGenerator::from_config(&config)));
 
         app.insert_resource(config)
             .insert_resource(generator)
             .init_resource::<PendingGenTasks>()
             .add_systems(Update, (stream_chunks_around_player, poll_generated_chunks).chain());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generator_from_config_respects_height_scale() {
+        let low_cfg = WorldGenConfig {
+            terrain_height_scale: 4.0,
+            ..default()
+        };
+        let high_cfg = WorldGenConfig {
+            terrain_height_scale: 40.0,
+            ..default()
+        };
+        let low_gen = DefaultTerrainGenerator::from_config(&low_cfg);
+        let high_gen = DefaultTerrainGenerator::from_config(&high_cfg);
+
+        // Compute max height spread across a grid of sample columns.
+        let spread = |g: &DefaultTerrainGenerator| {
+            let mut min_h = i32::MAX;
+            let mut max_h = i32::MIN;
+            for z in (0..128).step_by(8) {
+                for x in (0..128).step_by(8) {
+                    let h = g.surface_height(x, z);
+                    min_h = min_h.min(h);
+                    max_h = max_h.max(h);
+                }
+            }
+            max_h - min_h
+        };
+
+        assert!(spread(&high_gen) > spread(&low_gen));
     }
 }

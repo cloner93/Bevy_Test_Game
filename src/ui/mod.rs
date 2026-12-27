@@ -16,14 +16,17 @@ struct HotbarSlotBorder(usize);
 fn setup_ui(mut commands: Commands, registry: Res<BlockRegistry>) {
     // Center crosshair (two thin intersecting rectangles).
     commands
-        .spawn(Node {
-            position_type: PositionType::Absolute,
-            width: Val::Percent(100.0),
-            height: Val::Percent(100.0),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            ..default()
-        })
+        .spawn((
+            Pickable::IGNORE,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+        ))
         .with_children(|root| {
             root.spawn((
                 Node {
@@ -155,7 +158,7 @@ fn update_hud(
 
     if let Ok(mut text) = text_q.single_mut() {
         **text = format!(
-            "FPS: {fps:.0}\nPos: {:.1}, {:.1}, {:.1}\nChunk: {}, {}, {}\nLoaded: {} | Mode: {mode}\nBlock: [{}/7] {selected_block}\nWASD: Move | Space: Jump/Up | Shift: Sprint/Down | F: Fly\nLMB: Break | RMB: Place | {cursor_hint}",
+            "FPS: {fps:.0}\nPos: {:.1}, {:.1}, {:.1}\nChunk: {}, {}, {}\nLoaded: {} | Mode: {mode}\nBlock: [{}/7] {selected_block}\nWASD: Move | Space: Jump/Up | Shift: Sprint/Down | F: Fly\nLMB: Break | RMB: Place | Tab: Settings | {cursor_hint}",
             pos.x,
             pos.y,
             pos.z,

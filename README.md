@@ -13,11 +13,13 @@ The codebase is organized as independent Bevy plugins so future features—such 
 - **First-Person Controller & Physics (`player`)**: Smooth mouse look (`AccumulatedMouseMotion`), cursor lock/unlock (`CursorOptions`), walk/sprint/jump with gravity, fly mode toggle, and axis-separated AABB voxel collision.
 - **Voxel Interaction (`interaction`)**: Exact 3D Amanatides & Woo DDA raycasting, wireframe block highlight gizmo, left-click break, right-click place (with player-overlap prevention), and hotbar key selection (`1`–`7`).
 - **HUD & Telemetry (`ui`)**: Centered crosshair, FPS/position/chunk/mode debug panel, and 7-slot colored block hotbar.
+- **Live Settings Panel (`settings_panel`)**: Toggleable native in-game panel (`Tab`) for tweaking terrain generation (`Seed`, `Render Distance`, `Sea Level`, `Height Scale`, `Noise Freq`, live `Regenerate World`), player physics (`Walk Speed`, `Jump Speed`, `Gravity`, `Fly Speed`, `Mouse Sens`), and lighting/atmosphere (`Sun Angle`, `Sun Light`, `Ambient`, `Shadows`).
 
 ## Controls
 
 | Input | Action |
 | :--- | :--- |
+| `Tab` | Toggle live Settings Panel (auto-unlocks cursor) |
 | Left Click (when unlocked) | Capture / lock mouse cursor |
 | `Esc` | Release / unlock mouse cursor |
 | `W` `A` `S` `D` | Move horizontally |
@@ -73,6 +75,7 @@ Bevy_Test_Game/
     ├── meshing/mod.rs    # ChunkNeighborhood, face culling, AO & async meshing
     ├── player/mod.rs     # FPS camera, cursor lock, movement & AABB collision
     ├── interaction/mod.rs# DDA raycast, highlight gizmo, break/place & hotbar keys
+    ├── settings_panel/mod.rs # Toggleable live settings panel (world, physics, sky)
     └── ui/mod.rs         # Crosshair, debug overlay & hotbar UI
 ```
 

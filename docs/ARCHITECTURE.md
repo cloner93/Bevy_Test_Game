@@ -14,6 +14,7 @@ flowchart LR
     Meshing["MeshingPlugin<br/>(Async Face Culling &amp; AO)"]
     Player["PlayerPlugin<br/>(Input, Camera &amp; AABB Physics)"]
     Interaction["InteractionPlugin<br/>(DDA Raycast &amp; Block Edits)"]
+    Settings["SettingsPanelPlugin<br/>(Live World, Physics &amp; Lighting)"]
     UI["UiPlugin<br/>(Crosshair, HUD &amp; Hotbar)"]
 
     Blocks --> Meshing
@@ -23,6 +24,10 @@ flowchart LR
 
     WorldGen -->|"insert_chunk / remove_chunk"| World
     Interaction -->|"set_block (marks dirty)"| World
+    Settings -->|"Regenerate / clear chunks"| World
+    Settings -->|"Update config &amp; generator"| WorldGen
+    Settings -->|"Tune physics &amp; unlock cursor"| Player
+    Settings -->|"Cancel stale mesh tasks"| Meshing
     World -->|"Arc snapshots of 3x3x3"| Meshing
     World -->|"is_solid queries"| Player
     World -->|"raycast queries"| Interaction
@@ -80,6 +85,12 @@ Standard integer division (`/`) and remainder (`%`) round toward zero and misbeh
   - `face_normal`: outward unit normal of the hit face
 - Right-click placement checks `block_overlaps_aabb` against the player's bounding box in walk mode so players cannot trap themselves inside solid blocks.
 
+### 7. Live Settings Panel (`src/settings_panel/mod.rs`)
+- Pure native Bevy 0.20 UI panel toggled with `Tab` (`Display::None` when closed so hidden buttons never capture input).
+- Opening unlocks the cursor and signals `PlayerPlugin::manage_cursor_lock` not to recapture on button clicks.
+- Clicking **Regenerate World** cancels pending generation/meshing tasks, clears loaded chunks via `VoxelWorld::clear_all_chunks()`, installs a fresh `ActiveGenerator`, and repositions the player safely above the new surface.
+- Adjusting `Sun Angle` rotates the `SunLight` directional light and smoothly interpolates `ClearColor` across night, sunset, and day.
+
 ## Unit Test Coverage
 
 | Module | Test | What It Guarantees |
@@ -87,7 +98,11 @@ Standard integer division (`/`) and remainder (`%`) round toward zero and misbeh
 | `world::chunk` | `negative_coordinate_mapping_is_euclidean` | Exact mapping for zero, positive, and negative voxel coordinates |
 | `world::chunk` | `chunk_data_tracks_non_air_count` | Accurate `non_air_count` and `is_empty()` transitions |
 | `world` | `set_block_marks_boundary_neighbors_dirty` | Boundary edits trigger neighbor remeshing |
+| `world` | `clear_all_chunks_resets_world_and_returns_entities` | World reset clears chunks/dirty flags and returns entity handles |
+| `worldgen` | `generator_from_config_respects_height_scale` | Terrain elevation spread scales with `terrain_height_scale` |
 | `meshing` | `empty_chunk_produces_no_mesh` | Empty chunks produce no GPU mesh |
 | `meshing` | `single_block_has_six_faces_and_valid_winding` | 24 verts, 36 indices, and outward CCW normals on every triangle |
 | `meshing` | `adjacent_solid_blocks_cull_shared_face` | Adjacent opaque blocks cull their shared face (40 verts, 60 indices) |
 | `interaction` | `raycast_hits_expected_block_and_face` | DDA hits expected block coordinates, adjacent slot, and face normal |
+| `settings_panel` | `sky_color_is_darker_at_night_than_day` | Sky luminance responds properly to sun elevation |
+| `settings_panel` | `default_lighting_settings_match_expected_baseline` | Valid positive sun baseline and shadows enabled |
