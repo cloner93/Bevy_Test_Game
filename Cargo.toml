@@ -1,0 +1,23 @@
+[package]
+name = "bevy_voxel_game"
+version = "0.1.0"
+edition = "2024"
+description = "A modular, extensible Minecraft-like voxel game built with Bevy 0.20"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bevy = "0.20"
+noise = "0.9"
+futures-lite = "2"
+
+# Enable modest optimization for our crate in dev builds for smooth voxel performance.
+[profile.dev]
+opt-level = 1
+
+# Enable high optimization for dependencies (Bevy, noise, etc.) in dev builds.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

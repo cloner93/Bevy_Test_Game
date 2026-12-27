@@ -1,0 +1,13 @@
+//! Modular voxel game engine foundation built on Bevy 0.20.
+//!
+//! Each subsystem is exposed as a standalone Bevy [`Plugin`](bevy::app::Plugin)
+//! so features like biomes, greedy meshing, texture atlases, persistence, and
+//! multiplayer can be layered on without rewriting the core data model.
+
+pub mod blocks;
+pub mod interaction;
+pub mod meshing;
+pub mod player;
+pub mod ui;
+pub mod world;
+pub mod worldgen;
